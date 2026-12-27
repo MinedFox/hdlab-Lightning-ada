@@ -51,7 +51,7 @@ Match the user's chosen AI VRAM budget to the table below and explain your pick 
 - **Base profiles (`configs/`):**
   - `Muse-Glimmer-1.5 FITQ 2.0 + DFlash-2 (8 GB GPUs — Windows 11 / Linux)`: **`configs/glimmer15_fitq20_dflash2_tp1_8gb.toml`** (`n_active=2, n_pm=0, chunk=256, guard=320 MiB, ddtree k=15/7/3`; use `--slots 1` for solo max-context with `0%` KV watermark lockup)
   - `Muse-Glimmer-1.5 FITQ 2.0 + DFlash-2 (12 GB+ GPUs)`: `configs/glimmer15_fitq20_dflash2_tp1_auto.toml` or `configs/glimmer15_fitq20_dflash2_tp1.toml` (auto-shrinks slots/chunk if VRAM is tighter; add `--vision /path/to/vision_fq4 --vision-mode streaming` if vision is desired)
-  - `Muse-Glimmer-1.5 FITQ 2.0 (8 GB NoDraft / Max Context)`: `configs/glimmer15_fitq20_tp1_8gb.toml` (`n_active=2, n_pm=0, chunk=256, guard=320 MiB`)
+  - `Muse-Glimmer-1.5 FITQ 2.0 (8 GB NoDraft / Max Context)`: `configs/glimmer15_fitq20_tp1_8gb.toml` (`n_active=2, n_pm=0, chunk=256, guard=256 MiB`)
   - `Muse-Glimmer-1.5 FITQ 1.0 + DFlash-2`: `configs/glimmer15_fitq10_dflash2_24gb_coexist.toml` (up to 4 slots) or `configs/glimmer15_fitq10_dflash2_tp1_a100.toml` (shrink with `--slots N`)
   - `Qwen4-35B FITQ 1.0`: `configs/qwen4_35b_fitq10_tp1.toml`
   - `Gemma-4-31B BF16`: `configs/gemma4_31b_bf16_tp1.toml`
