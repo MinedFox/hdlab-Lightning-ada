@@ -36,14 +36,15 @@ Match the user's chosen AI VRAM budget to the table below and explain your pick 
 
 | AI VRAM Budget | Recommended Checkpoint | Default Launch Flags | Plain Reason |
 |---|---|---|---|
-| **8 GB** (`6.4–7.5 GiB` usable) | `FITQ 2.0` `t2` + `drafters/3l` (`5l` on Linux) + optional `vision_fq4` | `--max-vram <budget> --slots 1..2 --context 64k..128k` | Compact weights (`6.12 GiB` w/ `3l`) + streaming vision (`0 MiB` perm GPU) + adaptive `ddtree` (`k=15/7/3`) |
+| **8 GB** (`6.8–7.9 GiB` usable) | `FITQ 2.0` `t2` + `drafters/3l` (`5l` on Linux) + optional `vision_fq4` | `--profile configs/glimmer15_fitq20_dflash2_tp1_8gb.toml --slots 1..2` *(omit `--max-vram` on dedicated 8 GB Win11 so DXGI auto-budgets, or pass actual free VRAM)* | Compact 8 GB envelope (`chunk=256, n_pm=0, guard=320m`) + streaming vision (`0 MiB` perm GPU) + adaptive `ddtree` (`k=15/7/3`) |
 | **12 GB** (`~11 GiB` usable) | `FITQ 2.0` `t2` + `5l` (speed/long-ctx) or `t3` + `3l-kor`/`5l-kor` (quality) | `--max-vram 11g --slots 2..4 --context 128k..256k` | Roomy KV pool (`256K ≈ 1.68 GiB`) + adaptive `DFlash-2` |
 | **16 GB** (`~15 GiB` usable) | `t3` + `5l-kor` | `--max-vram 15g --slots 2..8 --context 256k..512k` | High quality + single-request context up to `512K` (no forced `131K` cap) |
 | **24 GB+** | `t4` (or `BF16` on 80 GB) + `5l-kor` | `--max-vram <budget> --slots 4..64 --context 256k..1m` | Full accuracy + high concurrency and multi-document prefix cache |
 
 - **Base profiles (`configs/`):**
-  - `Muse-Glimmer-1.5 FITQ 2.0 + DFlash-2 (Adaptive)`: `configs/glimmer15_fitq20_dflash2_tp1_auto.toml` or `configs/glimmer15_fitq20_dflash2_tp1.toml` (both open up to `k=15` with `ddtree` auto-tuning; add `--vision /path/to/vision_fq4 --vision-mode streaming` if vision is desired)
-  - `Muse-Glimmer-1.5 FITQ 2.0 (NoDraft)`: `configs/glimmer15_fitq20_tp1_8gb.toml`
+  - `Muse-Glimmer-1.5 FITQ 2.0 + DFlash-2 (8 GB GPUs — Windows 11 / Linux)`: **`configs/glimmer15_fitq20_dflash2_tp1_8gb.toml`** (`n_active=2, n_pm=0, chunk=256, guard=320 MiB, ddtree k=15/7/3`; use `--slots 1` for solo max-context with `0%` KV watermark lockup)
+  - `Muse-Glimmer-1.5 FITQ 2.0 + DFlash-2 (12 GB+ GPUs)`: `configs/glimmer15_fitq20_dflash2_tp1_auto.toml` or `configs/glimmer15_fitq20_dflash2_tp1.toml` (auto-shrinks slots/chunk if VRAM is tighter; add `--vision /path/to/vision_fq4 --vision-mode streaming` if vision is desired)
+  - `Muse-Glimmer-1.5 FITQ 2.0 (8 GB NoDraft / Max Context)`: `configs/glimmer15_fitq20_tp1_8gb.toml` (`n_active=2, n_pm=0, chunk=256, guard=320 MiB`)
   - `Muse-Glimmer-1.5 FITQ 1.0 + DFlash-2`: `configs/glimmer15_fitq10_dflash2_24gb_coexist.toml` (up to 4 slots) or `configs/glimmer15_fitq10_dflash2_tp1_a100.toml` (shrink with `--slots N`)
   - `Qwen4-35B FITQ 1.0`: `configs/qwen4_35b_fitq10_tp1.toml`
   - `Gemma-4-31B BF16`: `configs/gemma4_31b_bf16_tp1.toml`
@@ -60,15 +61,19 @@ Match the user's chosen AI VRAM budget to the table below and explain your pick 
 Pass only the basic sizing flags; omit everything else so safe defaults apply automatically (precedence: `CLI > env > TOML > safe default`; size units `g`/`gb` = GiB, `m`/`mb` = MiB):
 
 ```bash
+# Example: 8 GB GPU (Windows 11 / Linux) — use --slots 1 for solo max-context, or --slots 2 for C=2.
+# On 12 GB+ GPUs, switch --profile to configs/glimmer15_fitq20_dflash2_tp1_auto.toml.
+# On dedicated Windows 11 8 GB, omit --max-vram so DXGI local VRAM budget auto-sizes safely
+# (or set --max-vram to the free VRAM reported by nvidia-smi if sharing the GPU with other apps).
+# Keep --guard-bytes >= 320m (3L) / 256m (NoDraft) on display-attached Windows GPUs to avoid WDDM paging;
+# never drop guard to 64m. Add --queue-timeout 30 when connecting coding agents (e.g. OpenCode).
 LD_LIBRARY_PATH="$(pwd)/build/cuda:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" CUDA_MODULE_LOADING=EAGER ./target/release/hdlab-serve \
-  --profile configs/glimmer15_fitq20_dflash2_tp1_auto.toml \
+  --profile configs/glimmer15_fitq20_dflash2_tp1_8gb.toml \
   --checkpoint /path/to/glimmer15-fitq20/t2 \
   --drafter /path/to/glimmer15-fitq20/drafters/3l \
   --vision /path/to/glimmer15-fitq20/vision_fq4 \
   --vision-mode streaming \
-  --max-vram 8g \
-  --context 64k \
-  --slots 2 \
+  --slots 1 \
   --listen 127.0.0.1:8080 \
   --model muse-glimmer-1.5
 ```

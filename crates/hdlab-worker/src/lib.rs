@@ -672,18 +672,23 @@ impl Worker {
             ensure!(
                 msg.id == 0
                     && msg.opcode == READY
-                    && matches!(msg.data.len(), 48 | 56 | 64)
+                    && matches!(msg.data.len(), 48 | 56 | 64 | 68)
                     && msg.data[..8] == generation.to_le_bytes(),
                 "invalid ready handshake"
             );
             apply_ready_features(&mut launch, &msg.data[..msg.data.len().min(56)])?;
-            let (tail_pages, vision_page_bytes) = if msg.data.len() == 64 {
+            let (tail_pages, vision_page_bytes) = if msg.data.len() >= 64 {
                 (
                     u64::from(u32::from_le_bytes(msg.data[56..60].try_into()?)),
                     u64::from(u32::from_le_bytes(msg.data[60..64].try_into()?)),
                 )
             } else {
                 (0, 0)
+            };
+            let actual_capacity = if msg.data.len() == 68 {
+                u32::from_le_bytes(msg.data[64..68].try_into()?)
+            } else {
+                capacity
             };
             let layout = u64::from_le_bytes(msg.data[8..16].try_into()?);
             let pages = u64::from_le_bytes(msg.data[16..24].try_into()?);
@@ -694,14 +699,31 @@ impl Worker {
             ensure!(
                 vocab > 0
                     && context > 0
+                    && actual_capacity > 0
+                    && actual_capacity <= capacity
                     && tail_pages <= pages
                     && (tail_pages == 0 || vision_page_bytes > 0)
             );
             ensure!(layout != 0);
             let header = BundleHeader::new(layout, generation, tp as u32, execution);
+            // Single-slot live workers cannot have competing concurrent requests; do not
+            // lock 20% of a tight KV pool behind a multi-tenant watermark unless explicitly requested.
+            let effective_watermarks = if launch.live()
+                && actual_capacity == 1
+                && std::env::var("HDLAB_WATERMARKS_EXPLICIT").as_deref() != Ok("1")
+            {
+                KvWatermarks {
+                    min_free_kv_pct_new: 0,
+                    min_free_kv_pct_long_ctx: 0,
+                }
+            } else {
+                watermarks
+            };
             Ok((
                 header,
-                KvAdmission::for_layout(pages, watermarks, header)?,
+                KvAdmission::for_layout(pages, effective_watermarks, header)?,
+                effective_watermarks,
+                actual_capacity,
                 tail_pages,
                 vision_page_bytes,
                 vocab,
@@ -713,6 +735,8 @@ impl Worker {
         let (
             header,
             admission,
+            watermarks,
+            capacity,
             tail_pages,
             vision_page_bytes,
             vocab,
@@ -820,6 +844,9 @@ impl Worker {
     }
     pub fn context(&self) -> u32 {
         self.context
+    }
+    pub fn capacity(&self) -> u32 {
+        self.capacity
     }
     pub fn generation(&self) -> u64 {
         self.generation
@@ -3158,12 +3185,12 @@ pub fn child(args: &[String]) -> Result<()> {
     let pm = launch.profile().map_or(1, |p| p.n_pm);
     let opening = timetable::now();
     timetable::record("cb_worker_init", trace.start, opening, 0, 0, 0, "");
-    let (mut backend, caps) = if launch.live() {
+    let (mut backend, caps, capacity, live_plan) = if launch.live() {
         let manifest = timetable::Span::new("cb_manifest_open", 0, 0, 0, "kind=backend");
         let mut backend = Backend::with_manifest(generation, tp, manifest_fd, bundle_fd)?;
         drop(manifest);
-        let caps = profile::initialize(&mut backend.group, launch.profile().unwrap())?;
-        (backend, caps)
+        let init = profile::initialize(&mut backend.group, launch.profile().unwrap())?;
+        (backend, init.caps, init.n_active, Some((init.chunk_tokens, init.n_verify_cap)))
     } else {
         let _mock = timetable::Span::new("cb_arena_alloc", 0, 0, 0, "kind=mock");
         let (mock, caps) = ChaosMockBackend::with_slots(
@@ -3175,7 +3202,7 @@ pub fn child(args: &[String]) -> Result<()> {
             bundle_fd,
             execution.cp_kv_degree,
         )?;
-        (Backend { group: mock.group }, caps)
+        (Backend { group: mock.group }, caps, capacity, None)
     };
     // Both initialization paths return a sealed group. Keep the group
     // outside the coordinator so the guard drops before backend shutdown,
@@ -3197,7 +3224,11 @@ pub fn child(args: &[String]) -> Result<()> {
         if let Some(prof) = launch.profile() {
             ensure!(prof.chunk_tokens >= 64, "chunk_tokens must be >= 64");
         }
-        resolved_prefill_chunk(&launch)
+        let base = resolved_prefill_chunk(&launch);
+        match live_plan {
+            Some((chunk, _)) => (base.min(chunk) / 64 * 64).max(64),
+            None => base,
+        }
     } else {
         ChaosMockBackend::MAX_ROWS
     };
@@ -3277,15 +3308,17 @@ pub fn child(args: &[String]) -> Result<()> {
         is_dflash2: launch.profile().is_some_and(|p| p.draft == "dflash2"),
         draft_tree: launch.profile().and_then(|p| p.draft_tree.clone()),
         verify_slot_cap: launch.profile().map_or(1, |p| {
-            if p.draft == "dflash2" && p.n_verify_cap > 0 {
-                p.n_verify_cap as usize
+            let cap = live_plan.map_or(p.n_verify_cap, |(_, v)| v);
+            if p.draft == "dflash2" && cap > 0 {
+                cap as usize
             } else {
                 slots
             }
         }),
-        verify_row_cap: launch
-            .profile()
-            .map_or(prefill_rows as usize, |p| p.chunk_tokens as usize)
+        verify_row_cap: live_plan
+            .map(|(chunk, _)| chunk as usize)
+            .or_else(|| launch.profile().map(|p| p.chunk_tokens as usize))
+            .unwrap_or(prefill_rows as usize)
             .max(dspark::CHAIN_ROWS as usize),
         ordinary: capacity as usize,
         boundary: coordinator_boundary(&launch),
@@ -3341,7 +3374,7 @@ pub fn child(args: &[String]) -> Result<()> {
         .map(Bundles::base_and_page_bytes)
         .transpose()?
         .unwrap_or_default();
-    let mut ready = [0u8; 64];
+    let mut ready = [0u8; 68];
     ready[48..56].copy_from_slice(&caps.feature_bits.to_le_bytes());
     let tail_pages = if launch.profile().is_some_and(profile::glimmer_vision) {
         caps.host_transit_bytes.div_ceil(ranks[0].page_bytes)
@@ -3372,6 +3405,7 @@ pub fn child(args: &[String]) -> Result<()> {
     ready[28..32].copy_from_slice(&(context as u32).to_le_bytes());
     ready[32..40].copy_from_slice(&ckpt_base.to_le_bytes());
     ready[40..48].copy_from_slice(&ckpt_page.to_le_bytes());
+    ready[64..68].copy_from_slice(&capacity.to_le_bytes());
     ensure!(ep.reply(0, READY, &ready)?);
     if trace.start != 0 {
         let ready = timetable::now();

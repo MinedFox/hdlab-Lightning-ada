@@ -256,9 +256,11 @@ struct LinearScratch {
             max_k = std::max({cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim, cfg.intermediate_size});
             const auto input_k = std::max(max_k, draft_input);
             const auto out_w = std::max(input_k, f32_out_width);
-            fitq_in_bytes = align_up(uint64_t(rows) * input_k * sizeof(float), 256);
+            // FITQ 2.0 DFlash-2 reads BF16 taps directly into fitq_ws (rht_workspace_bytes),
+            // so fitq_in and bf16_stage only serve target projections bounded by max_k.
+            fitq_in_bytes = align_up(uint64_t(rows) * max_k * sizeof(float), 256);
             fitq_out_bytes = draft_f32_out ? align_up(uint64_t(rows) * out_w * sizeof(float), 256) : 0ull;
-            const uint64_t bf16_stage = align_up(uint64_t(rows) * input_k * sizeof(__nv_bfloat16), 256);
+            const uint64_t bf16_stage = align_up(uint64_t(rows) * max_k * sizeof(__nv_bfloat16), 256);
             fitq_ws_bytes = std::max<uint64_t>({fitq20::rht_workspace_bytes(rows, input_k, 16u), bf16_stage, 16384ull});
             (void)draft_hidden;
             if (mode == ExecMode::Strict) return;
@@ -2526,17 +2528,34 @@ struct Driver::Impl {
             for (uint32_t i = 0; i < nev; ++i) cudaEventCreate(&prof_events[i]);
         }
         if (opts.exec_mode == ExecMode::Fast && !profile_enabled && !prof_enabled && env_use_graph()) {
-            // Capture records decode and verify operations without
-            // running them, so it must neither invoke trace hooks nor read inputs.
-            auto* trace = opts.trace;
-            opts.trace = nullptr;
-            const bool ready = prepare_decode_graphs(err);
-            opts.trace = trace;
-            if (!ready) return false;
-            if (draft.loaded && draft.cfg.is_fitq() && !trace && !opts.draft_trace &&
-                env_use_graph("HDLAB_GLIMMER_DRAFT_GRAPH") &&
-                !draft.prepare_graphs(stream, lm_head_w, d_logits, max_logit_rows, draft_limit, reused,
-                                      [this] { note_allocation(); }, err)) return false;
+#ifdef _WIN32
+            constexpr uint64_t kGraphMinHeadroom = 128ull << 20;
+            const bool skip_low_guard = ac.guard_bytes > 0 && ac.guard_bytes < kGraphMinHeadroom;
+            if (skip_low_guard) {
+                std::fprintf(stderr,
+                             "glimmer15: guard_bytes (%llu MiB) < 128 MiB on Windows; skipping CUDA graphs to avoid WDDM paging\n",
+                             static_cast<unsigned long long>(ac.guard_bytes >> 20));
+            }
+#else
+            constexpr uint64_t kGraphMinHeadroom = 64ull << 20;
+            constexpr bool skip_low_guard = false;
+#endif
+            if (!skip_low_guard) {
+                // Capture records decode and verify operations without
+                // running them, so it must neither invoke trace hooks nor read inputs.
+                auto* trace = opts.trace;
+                opts.trace = nullptr;
+                const bool ready = prepare_decode_graphs(err, kGraphMinHeadroom);
+                opts.trace = trace;
+                if (!ready) return false;
+                if (draft.loaded && draft.cfg.is_fitq() && !trace && !opts.draft_trace &&
+                    env_use_graph("HDLAB_GLIMMER_DRAFT_GRAPH") &&
+                    !draft.prepare_graphs(
+                        stream, lm_head_w, d_logits, max_logit_rows, draft_limit, reused,
+                        [this] { note_allocation(); }, err,
+                        [this](size_t& fb, size_t& tb) { return available_memory(device, fb, tb); },
+                        kGraphMinHeadroom)) return false;
+            }
 #ifdef _WIN32
             if (opts.on_arena_ready) opts.on_arena_ready("graphs", ac.guard_bytes);
 #endif
@@ -2706,6 +2725,24 @@ struct Driver::Impl {
         } else {
             launch(std::false_type{});
         }
+    }
+
+    void maybe_win32_tdr_yield(uint32_t layer, uint32_t rows, const VerifyRow* verify) {
+#ifdef _WIN32
+        // Split 52-layer long-context prefill submissions into 4x13-layer WDDM batches
+        // so display-attached Windows GPUs cannot trip the 2-second TDR watchdog.
+        if (!verify && rows > decode_rows && (layer == 12u || layer == 25u || layer == 38u)) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                cap_st == cudaStreamCaptureStatusNone) {
+                cudaStreamSynchronize(stream);
+            }
+        }
+#else
+        (void)layer;
+        (void)rows;
+        (void)verify;
+#endif
     }
 
     void capture_tap(uint32_t layer, uint32_t rows) {
@@ -2986,6 +3023,7 @@ struct Driver::Impl {
             t_end(prof_acc.norms_act_ms);
 
             capture_tap(l, rows);
+            maybe_win32_tdr_yield(l, rows, verify);
             if (opts.trace && l == 0) emit_trace("l0_out", d_hidden + size_t(rows - 1) * H, H, false);
             if (opts.trace && l == 3) emit_trace("l3_out", d_hidden + size_t(rows - 1) * H, H, false);
             if (opts.trace && l == cfg.num_hidden_layers - 1) emit_trace("l51_out", d_hidden + size_t(rows - 1) * H, H, false);
@@ -3311,6 +3349,7 @@ struct Driver::Impl {
             t_end(prof_acc.norms_act_ms);
 
             capture_tap(l, rows);
+            maybe_win32_tdr_yield(l, rows, verify);
             if (opts.trace && l == 0) emit_trace("l0_out", d_hidden + size_t(rows - 1) * H, H, false);
             if (opts.trace && l == 3) emit_trace("l3_out", d_hidden + size_t(rows - 1) * H, H, false);
             if (opts.trace && l == cfg.num_hidden_layers - 1) emit_trace("l51_out", d_hidden + size_t(rows - 1) * H, H, false);
@@ -3370,8 +3409,19 @@ struct Driver::Impl {
     }
 #endif // HDLAB_ENABLE_QUANT_FITQ20
 
-    bool prepare_decode_graphs(std::string* err) {
+    bool prepare_decode_graphs(std::string* err, uint64_t min_free_bytes = (64ull << 20)) {
         auto capture = [&](uint32_t rows, cudaGraphExec_t& exec, const VerifyRow* verify) {
+            size_t free_b = 0, tot_b = 0;
+            if (!available_memory(device, free_b, tot_b)) {
+                if (err) *err = std::string(verify ? "verify" : "decode") + " graph memory query failed";
+                return false;
+            }
+            if (free_b < min_free_bytes) {
+                std::fprintf(stderr,
+                             "glimmer15: low local VRAM headroom (%.1f MiB), remaining %s shapes use eager\n",
+                             double(free_b) / 1048576.0, verify ? "verify" : "decode");
+                return true;
+            }
             // Inputs are device pointers only. Replay uploads metadata and stages
             // host embeddings before launch, so capture needs no sample batch.
             cudaError_t status = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
@@ -3421,7 +3471,7 @@ struct Driver::Impl {
             for (auto b : buckets) {
                 if (b >= max_verify_rows) break;
                 if (!capture(b, verify_graphs[b], d_verify_rows)) return false;
-                if (verify_graphs.empty()) return true; // Decode graphs remain usable.
+                if (verify_graphs.empty() || !verify_graphs[b]) return true; // Decode/smaller verify graphs remain usable.
             }
             return capture(max_verify_rows, verify_graphs[max_verify_rows], d_verify_rows);
         }
@@ -3677,6 +3727,7 @@ struct Driver::Impl {
             // Both paths leave the rounded post-add residual in d_hidden. Only
             // d_norm or hidden_act receives the next layer's normalized input.
             capture_tap(l, rows);
+            maybe_win32_tdr_yield(l, rows, verify);
             if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 11);
             if (opts.trace && l == 0) emit_trace("l0_out", d_hidden + size_t(rows - 1) * H, H, false);
             if (opts.trace && l == 3) emit_trace("l3_out", d_hidden + size_t(rows - 1) * H, H, false);

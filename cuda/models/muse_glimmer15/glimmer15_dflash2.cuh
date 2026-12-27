@@ -1832,20 +1832,23 @@ struct DFlash2Engine : DraftScratch {
 
     // Capture only the device computation. Tokens, gathered embeddings and
     // all request-dependent fields are staged on the same stream before replay.
-    template<class Note>
+    template<class Note, class QueryMem>
     bool prepare_graphs(cudaStream_t st, const qlinear::Weight& head, float* logits,
-                        uint32_t logit_rows, uint32_t limit, uint64_t headroom, Note note, std::string* err) {
+                        uint32_t logit_rows, uint32_t limit, uint64_t headroom, Note note,
+                        std::string* err, QueryMem query_mem, uint64_t min_free_bytes = (64ull << 20)) {
         const DraftInput device(d_block_toks, input_rows);
         for (uint32_t len = 2; len <= limit + 1; ++len) {
             const uint32_t cap = std::min(max_slots, batch_rows / len);
             for (uint32_t n = 1; n <= cap; n = std::min(n * 2, cap)) {
-                size_t free_bytes, total_bytes;
-                if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                size_t free_bytes = 0, total_bytes = 0;
+                if (!query_mem(free_bytes, total_bytes)) {
                     if (err) *err = "draft graph memory query failed";
                     return false;
                 }
-                if (free_bytes < (64ull << 20) + headroom) {
-                    std::fprintf(stderr, "glimmer15: low graph headroom, remaining draft shapes use eager\n");
+                if (free_bytes < min_free_bytes + headroom) {
+                    std::fprintf(stderr,
+                                 "glimmer15: low local VRAM headroom (%.1f MiB), remaining draft shapes use eager\n",
+                                 double(free_bytes) / 1048576.0);
                     return true;
                 }
                 cudaGraph_t graph{};
@@ -1880,6 +1883,14 @@ struct DFlash2Engine : DraftScratch {
             }
         }
         return true;
+    }
+
+    template<class Note>
+    bool prepare_graphs(cudaStream_t st, const qlinear::Weight& head, float* logits,
+                        uint32_t logit_rows, uint32_t limit, uint64_t headroom, Note note, std::string* err) {
+        return prepare_graphs(
+            st, head, logits, logit_rows, limit, headroom, note, err,
+            [](size_t& f, size_t& t) { return cudaMemGetInfo(&f, &t) == cudaSuccess; });
     }
 
     // The driver has validated the slot ranges, anchors and draft depths.

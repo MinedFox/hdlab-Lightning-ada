@@ -726,15 +726,18 @@ Server, Security & Timeouts:
             }
             if let Some(chunk) = chunk_tokens {
                 profile.chunk_tokens = chunk;
+                env_overrides.push(("HDLAB_CHUNK_EXPLICIT", Some("1".into())));
                 if chunk > 4096 {
                     env_overrides.push(("HDLAB_MAX_PREFILL_CHUNK", Some(chunk.to_string())));
                 }
             }
             if let Some(g) = guard_bytes {
                 profile.guard_bytes = g;
+                env_overrides.push(("HDLAB_GUARD_EXPLICIT", Some("1".into())));
             }
             if let Some(pct) = min_free_kv_pct_new {
                 profile.watermarks.min_free_kv_pct_new = pct;
+                env_overrides.push(("HDLAB_WATERMARKS_EXPLICIT", Some("1".into())));
                 if min_free_kv_pct_long_ctx.is_none()
                     && profile.watermarks.min_free_kv_pct_long_ctx > pct
                 {
@@ -743,9 +746,11 @@ Server, Security & Timeouts:
             }
             if let Some(pct) = min_free_kv_pct_long_ctx {
                 profile.watermarks.min_free_kv_pct_long_ctx = pct;
+                env_overrides.push(("HDLAB_WATERMARKS_EXPLICIT", Some("1".into())));
             }
             if let Some(long_ctx) = long_context_tokens {
                 profile.long_context_tokens = Some(long_ctx);
+                env_overrides.push(("HDLAB_LONG_CONTEXT_TOKENS", Some(long_ctx.to_string())));
             }
             if let Some(budget) = prefix_cache_budget {
                 profile.checkpoint_budget_bytes = Some(budget);
@@ -763,6 +768,7 @@ Server, Security & Timeouts:
                 profile.n_active = n;
                 profile.n_verify_cap = profile.n_verify_cap.min(n);
                 profile.draft_auto_max_active = profile.draft_auto_max_active.min(n);
+                env_overrides.push(("HDLAB_SLOTS_EXPLICIT", Some("1".into())));
             }
             if let Some(choice) = drafter {
                 match choice {
@@ -1334,6 +1340,25 @@ mod tests {
         assert!(Options::parse(&["--profile", a100, "--checkpoint", "/tmp/ckpt", "--replicas", "0"].map(String::from)).is_err());
         assert!(Options::parse(&["--profile", a100, "--checkpoint", "/tmp/ckpt", "--chunk-tokens", "100"].map(String::from)).is_err());
         assert!(Options::parse(&["--profile", a100, "--checkpoint", "/tmp/ckpt", "--worker-timeout", "2"].map(String::from)).is_err());
+
+        // Validate dedicated 8 GB FITQ 2.0 DFlash-2 & NoDraft profiles.
+        let p8_draft = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../configs/glimmer15_fitq20_dflash2_tp1_8gb.toml"
+        );
+        let p8_nodraft = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../configs/glimmer15_fitq20_tp1_8gb.toml"
+        );
+        let o8d = Options::parse(&["--profile", p8_draft, "--checkpoint", "/tmp/ckpt"].map(String::from))?;
+        let d8 = o8d.launch.profile().unwrap();
+        assert_eq!((d8.n_active, d8.n_pm, d8.chunk_tokens, d8.guard_bytes), (2, 0, 256, 320 << 20));
+        assert_eq!((d8.watermarks.min_free_kv_pct_new, d8.watermarks.min_free_kv_pct_long_ctx), (5, 0));
+        assert_eq!(d8.draft, "dflash2");
+        let o8n = Options::parse(&["--profile", p8_nodraft, "--checkpoint", "/tmp/ckpt"].map(String::from))?;
+        let n8 = o8n.launch.profile().unwrap();
+        assert_eq!((n8.n_active, n8.n_pm, n8.chunk_tokens, n8.guard_bytes), (2, 0, 256, 256 << 20));
+        assert_eq!(n8.draft, "off");
         Ok(())
     }
 }

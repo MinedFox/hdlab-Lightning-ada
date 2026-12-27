@@ -75,6 +75,7 @@ pub struct KvAdmission {
     free: u64,
     high: u64,
     low: u64,
+    long_ctx_tokens: u64,
     paused: bool,
     reclaimable_pages: u64,
     layout: PageLayout,
@@ -115,6 +116,7 @@ impl KvAdmission {
             free: total,
             high: pages(limits.min_free_kv_pct_new),
             low: pages(limits.min_free_kv_pct_long_ctx),
+            long_ctx_tokens: long_context_tokens(),
             paused: false,
             reclaimable_pages: 0,
             layout,
@@ -317,7 +319,7 @@ impl KvAdmission {
         let tokens = prompt.checked_add(output).context("context overflow")?;
         let n = tokens.div_ceil(64);
         let private = n - pages.len() as u64;
-        let floor = if tokens >= LONG_CONTEXT_TOKENS {
+        let floor = if tokens >= self.long_ctx_tokens {
             self.low
         } else {
             self.high

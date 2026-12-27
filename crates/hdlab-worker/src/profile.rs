@@ -113,11 +113,19 @@ pub fn profile_kv(profile: &Profile) -> Result<Kv> {
 
 /// Plan against the actual rank limits. Native drivers may pad each layer
 /// beyond the logical payload, so use the queried physical stride.
-pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCapsC> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Initialized {
+    pub caps: ModelCapsC,
+    pub n_active: u32,
+    pub chunk_tokens: u32,
+    pub n_verify_cap: u32,
+}
+
+pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<Initialized> {
     let mut kv = profile_kv(p)?;
     let mode = draft_mode_code(&p.draft)?;
     let decode_rows = (p.n_active + p.n_pm).max(mode.block_rows);
-    let config = ArenaConfigC {
+    let mut config = ArenaConfigC {
         n_active: p.n_active,
         n_pm: p.n_pm,
         n_transit: p.n_transit,
@@ -173,12 +181,43 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
         .max()
         .unwrap_or(80 * GIB);
     let explicit_ceiling = p.available_bytes.filter(|&v| v > 0);
+    let explicit_slots = std::env::var("HDLAB_SLOTS_EXPLICIT").as_deref() == Ok("1");
+    let explicit_chunk = std::env::var("HDLAB_CHUNK_EXPLICIT").as_deref() == Ok("1");
+    let explicit_guard = std::env::var("HDLAB_GUARD_EXPLICIT").as_deref() == Ok("1");
+    let graph_guard = if p.draft == "dflash2" {
+        320 << 20
+    } else {
+        256 << 20
+    };
+    let effective_budget = explicit_ceiling.unwrap_or(max_device_total);
+    // On <= 9 GiB GPUs/caps (e.g. 8 GB cards), start from a compact Glimmer envelope
+    // for any parameter the user did not explicitly pin so KV cache is not starved by
+    // 12 GB+ defaults (n_active=8, chunk=1024, guard=512 MiB).
+    if p.glimmer() && effective_budget <= 9 * GIB {
+        if !explicit_slots && config.n_active > 2 {
+            config.n_active = 2;
+            config.n_verify_cap = config.n_verify_cap.min(2);
+        }
+        if !explicit_chunk && config.chunk_tokens > 256 {
+            config.chunk_tokens = 256;
+        }
+        if !explicit_guard && config.guard_bytes > graph_guard {
+            config.guard_bytes = graph_guard;
+        }
+        if p.draft == "dflash2" && config.n_active <= 2 && config.logits_rows > 32 {
+            config.logits_rows = 32;
+        }
+    }
     let search = Search {
         devices: &devices,
-        ceiling: explicit_ceiling.unwrap_or(max_device_total),
+        ceiling: effective_budget,
         kv,
-        min_active: p.n_active,
-        min_chunk: p.chunk_tokens,
+        min_active: if explicit_slots { config.n_active } else { 1 },
+        min_chunk: if explicit_chunk {
+            config.chunk_tokens
+        } else {
+            config.chunk_tokens.min(256).max(64)
+        },
         min_context: p.min_context,
         extra_pages: 0,
     };
@@ -187,7 +226,6 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
     let mut choose = |config| {
         search.choose_with_execution_capped(config, p.execution, max_pages, |a| Ok(group.query(a)?))
     };
-    let graph_guard = 320 << 20;
     // Auto retries the same min_context and graph budget with host weights.
     let mut fit = |cfg: ArenaConfigC| {
         choose(cfg).or_else(|err| {
@@ -205,9 +243,9 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
         std::env::var("HDLAB_GLIMMER_GRAPH").as_deref(),
         Ok("0" | "off" | "OFF")
     );
-    // On >=20 GiB GPUs without an explicit VRAM cap, add graph_guard on top of
-    // guard_bytes so CUDA graph instantiation never leaves <300 MiB free.
-    let desired_guard = if p.draft == "dflash2" && config.guard_bytes > 0 && graphs_enabled {
+    // Reserve graph headroom for all Glimmer modes (including NoDraft) so CUDA graph
+    // instantiation never exhausts local VRAM or triggers Windows WDDM paging.
+    let desired_guard = if p.glimmer() && config.guard_bytes > 0 && graphs_enabled {
         if explicit_ceiling.is_none() && max_device_total >= 20 * GIB && config.guard_bytes < GIB {
             config.guard_bytes.saturating_add(graph_guard).min(GIB)
         } else {
@@ -216,18 +254,54 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
     } else {
         config.guard_bytes
     };
+    let tight_fallback = |base: ArenaConfigC| ArenaConfigC {
+        guard_bytes: if !explicit_guard && base.guard_bytes > graph_guard {
+            graph_guard
+        } else {
+            base.guard_bytes
+        },
+        logits_rows: if p.draft == "dflash2" && base.logits_rows > 32 {
+            32
+        } else {
+            base.logits_rows
+        },
+        ..base
+    };
     let plan = if desired_guard > config.guard_bytes {
         fit(ArenaConfigC {
             guard_bytes: desired_guard,
             ..config
         })
-        .or_else(|_| fit(config))?
+        .or_else(|_| fit(config))
     } else {
-        fit(config)?
-    };
+        fit(config)
+    }
+    .or_else(|err| {
+        let tight = tight_fallback(config);
+        if tight.guard_bytes < config.guard_bytes || tight.logits_rows < config.logits_rows {
+            fit(tight)
+        } else {
+            Err(err)
+        }
+    })?;
     plan.init_and_seal(group)?;
     let r = &plan.ranks[0];
     let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
+    if plan.config.n_active < p.n_active
+        || plan.config.chunk_tokens < p.chunk_tokens
+        || plan.config.guard_bytes < p.guard_bytes
+    {
+        eprintln!(
+            "hdlab-worker: auto-fit adjusted n_active {}->{} chunk_tokens {}->{} guard_mib {}->{} for usable_mib={:.1}",
+            p.n_active,
+            plan.config.n_active,
+            p.chunk_tokens,
+            plan.config.chunk_tokens,
+            p.guard_bytes >> 20,
+            plan.config.guard_bytes >> 20,
+            mib(r.usable),
+        );
+    }
     eprintln!(
         "hdlab-worker: sealed arena pages={} kv_tokens={} serve_peak_mib={:.1} usable_mib={:.1} W_mib={:.1} S_mib={:.1} P_mib={:.1} F_mib={:.1} T_mib={:.1}",
         plan.config.pages,
@@ -240,7 +314,12 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
         mib(r.f),
         mib(r.t),
     );
-    Ok(plan.driver_caps)
+    Ok(Initialized {
+        caps: plan.driver_caps,
+        n_active: plan.config.n_active,
+        chunk_tokens: plan.config.chunk_tokens,
+        n_verify_cap: plan.config.n_verify_cap,
+    })
 }
 
 /// The text driver checks these companion cursors against its committed cut.

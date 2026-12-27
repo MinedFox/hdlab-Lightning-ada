@@ -1,4 +1,23 @@
-# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.92.0`)
+# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.92.1`)
+
+## `v0.92.1` — 8 GB Auto-Fit, Compact `FITQ 2.0` Profiles & Windows 11 Stability Hardening
+
+Key upgrades since `v0.92.0`:
+- **Dedicated 8 GB profiles & `<= 9 GiB` auto-fit:** adds `configs/glimmer15_fitq20_dflash2_tp1_8gb.toml` (`n_active=2, n_pm=0, chunk_tokens=256, draft_verify_row_budget=32, guard_bytes=320 MiB`), tightens `configs/glimmer15_fitq20_tp1_8gb.toml` (`guard_bytes=256 MiB`), and unlocks automatic `n_active` / `chunk_tokens` / `guard_bytes` shrink synced over the worker `READY` handshake so even 12 GB+ `auto` profiles boot cleanly on 8 GB GPUs with zero `fit` errors.
+- **Windows 11 WDDM / TDR hardening:** gates both `prepare_decode_graphs` and `draft.prepare_graphs` against DXGI local VRAM headroom (`available_memory`), extends `graph_guard` to NoDraft Glimmer (`256 MiB`), skips CUDA graph capture when Windows `--guard-bytes < 128 MiB`, and yields periodically during 52-layer Win32 long-context prefill to prevent 2-second WDDM TDR resets.
+- **Solo-slot watermark relief & `FITQ 2.0` scratch reduction:** removes multi-tenant 20% KV watermark lockup on single-slot (`n_active=1`) live workers, wires `--long-context-tokens` into `KvAdmission`, and eliminates `5x` `draft_input` over-allocation in `FITQ 2.0` `LinearScratch` (`-76.4 MiB` at `chunk=1024`, `-19.1 MiB` at `chunk=256`).
+
+### Verified Windows 8 GB VRAM-Cap Simulation on Physical RTX 3060 (`sm_86`, `FITQ 2.0 t2`)
+
+| Case | Usable Cap | Sealed `W / S / F / P` (MiB) | Sealed KV (`max_model_len`) | `max_concurrency` | Verification |
+|---|---:|---|---:|---:|---|
+| `glimmer15_fitq20_dflash2_tp1_8gb.toml` + `3L`, `--slots 1` | `7,587 MiB` | `6,268.1 / 90.5 / 137.4 / 768.8` | **`117,440 tok`** (`114.7K`) | `1` | `95%` single-req reserve (`111,440` tok) `HTTP 200` |
+| `glimmer15_fitq20_dflash2_tp1_8gb.toml` + `3L`, `--slots 2` | `7,700 MiB` | `6,268.1 / 135.7 / 166.3 / 807.3` | **`123,328 tok`** (`120.4K`) | `2` | `HTTP 200`, `0` spills |
+| `glimmer15_fitq20_dflash2_tp1_auto.toml` + `3L` *(zero flags)* | `7,587 MiB` | `6,268.1 / 181.0 / 195.3 / 619.6` | **`94,656 tok`** (`92.4K`) | `2` *(auto `8->2`)* | Auto-fit `chunk 1024->256`, `guard 512->320`, `HTTP 200` |
+| `glimmer15_fitq20_tp1_8gb.toml` *(NoDraft)*, `--slots 1` | `7,500 MiB` | `5,931.6 / 90.5 / 56.8 / 1,164.7` | **`177,920 tok`** (`173.8K`) | `1` | `95%` single-req reserve (`168,896` tok) `HTTP 200` |
+| `glimmer15_fitq20_tp1_8gb.toml` *(NoDraft)*, `--slots 2` | `7,600 MiB` | `5,931.6 / 135.7 / 58.0 / 1,218.3` | **`186,112 tok`** (`181.8K`) | `2` | `256 MiB` graph guard, `HTTP 200` |
+
+---
 
 ## `v0.92.0` — Adaptive `DFlash-2` (`k=15/7/3` + `ddtree`), `FITQ 2.0` `M<=16` Speedup & Streaming `vision_fq4`
 
