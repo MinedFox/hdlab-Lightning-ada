@@ -13,7 +13,7 @@ When a user asks you to install, pick a checkpoint for, or run `hdlab-Lightning`
 
 | Ask the User (Plain Language Only) | Auto-Configure Silently (Do NOT Ask) |
 |---|---|
-| **1. GPU memory budget:** "How much of your GPU should AI use?" (dedicated vs. leave 4–8 GB free for desktop/apps/games) | **Model/profile wiring:** base TOML profile, `rht_int8_kv` format, host-RAM embedding offload (auto on `<= 20 GiB`), CUDA Graph, adaptive `DFlash-2` depth (`k=15/7/3`, `ddtree`) & codebook offload |
+| **1. GPU memory budget & monitor:** "How much of your GPU should AI use?" (on 8 GB GPUs, also check `display_active` or ask if a monitor is plugged into the GPU — suggest moving it to CPU integrated graphics if available) | **Model/profile wiring:** base TOML profile, `rht_int8_kv` format, host-RAM embedding offload (auto on `<= 20 GiB`), CUDA Graph, adaptive `DFlash-2` depth (`k=15/7/3`, `ddtree`) & codebook offload |
 | **2. Usage style:** solo vs. shared concurrency, normal chat vs. long documents/coding | **Per-request context cap:** leave `--max-model-len` unset by default so requests scale automatically up to `min(model native limit, KV pool)` (up to `1m` on `Muse-Glimmer-1.5` & `Gemma-4`) |
 | **3. Image input (optional):** only ask if the model supports vision and the user has not mentioned it | **Internal tuning & policies:** `--chunk-tokens`, `--guard-bytes`, KV watermarks (`--min-free-kv-pct*`, `--long-context-tokens`), `--prefix-cache*`, `--queue-timeout`, `--worker-timeout`, `--boot-timeout`, `--default-temperature`/`top-p`/`max-tokens`, `--cors-origin`, `--max-body-mib`, `--load-threads` |
 
@@ -21,9 +21,16 @@ When a user asks you to install, pick a checkpoint for, or run `hdlab-Lightning`
 
 ---
 
-## Step 1 — Inspect the User's GPU
+## Step 1 — Inspect the User's GPU & Display Attachment
 
-Check GPU name, total VRAM, and free VRAM (`nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv`). Do not silently launch with uncapped `--context max` on a shared GPU (uncapped KV pre-allocation fills all remaining VRAM).
+Check GPU name, total/free VRAM, and whether a monitor is attached (`nvidia-smi --query-gpu=name,memory.total,memory.free,display_active,display_mode --format=csv`). Do not silently launch with uncapped `--context max` on a shared GPU (uncapped KV pre-allocation fills all remaining VRAM).
+
+- **Display-attached 8 GB GPU check (Windows 11 / Linux desktop):**
+  - If `display_active` is `Enabled` (or cannot be determined) on an **8 GB GPU**, ask/inform the user in plain language: *"Is your monitor plugged into this GPU? If your CPU has integrated graphics (iGPU), plugging the monitor into the motherboard frees ~0.5–1.0 GiB of VRAM for longer context and higher stability."*
+  - If the monitor stays plugged into the 8 GB GPU:
+    - Default to **`configs/glimmer15_fitq20_dflash2_tp1_8gb.toml`** with **`--slots 1`** (`C=1`, solo watermark auto-relaxed to `0%`) + `drafters/3l` (`6.66 GiB` fixed+guard, leaving **`~43K–117K`** usable KV depending on desktop/browser load — streaming `vision_fq4` also fits at `0 MiB` permanent GPU).
+    - Keep `--guard-bytes` at default **`320m`** (`256m` for NoDraft) — **never** shrink guard to `64m` on a display-attached Windows GPU (causes WDDM host-RAM paging and 100% GPU stalls).
+    - Omit `--max-vram` so DXGI local VRAM budgeting auto-sizes safely (or set `--max-vram` to actual `memory.free` if sharing with heavy apps), and add **`--queue-timeout 30`** when connecting multi-request coding agents (e.g., OpenCode).
 
 ## Step 2 — Pick Quantization & Defaults by AI VRAM Budget
 
