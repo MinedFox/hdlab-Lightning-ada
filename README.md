@@ -2,7 +2,7 @@
 
 Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine for Linux and native Windows 11. Supports `FITQ 2.0`, `FITQ 1.0`, `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, speculative decoding (`DFlash-2`, `DSpark`), multimodal vision, prefix caching, CUDA Graph execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and custom BF16/INT8 Tensor Core kernels remove all external GPU math library dependencies (`0` `cuBLAS`/`cuBLASLt`). Supports all INT8 Tensor Core-capable NVIDIA GPUs (`sm_80`–`sm_121` + `compute_80` PTX forward compatibility); physically verified on Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`).
 
-**Latest release:** [`v0.92.1`](https://github.com/pora1245/hdlab-Lightning/tags) — 8 GB Windows 11/Linux auto-fit & compact `FITQ 2.0` profiles (`configs/glimmer15_fitq20_dflash2_tp1_8gb.toml`), DXGI-aware CUDA Graph headroom guards & Win32 prefill TDR yield, solo-slot watermark relief, and `FITQ 2.0` scratch reduction ([release benchmarks](docs/BENCHMARKS.md)).
+**Latest release:** [`v0.92.2`](https://github.com/pora1245/hdlab-Lightning/tags) — 8 GB planner shortfall diagnostics & auto-fit `n_pm` sync (#1), Windows prefix-cache state-slot recycling on `punch_hole` error 87 (#2), Muse Glimmer 1.5 token-level `reasoning_tokens` & channel-aware `LangGuard` (#3), and `reasoning_effort` `off`/`none`/`minimal` & direct-answer prefill (#4) ([release benchmarks](docs/BENCHMARKS.md)).
 
 ## Footprint
 
@@ -135,7 +135,7 @@ All runs verified with `post_seal_calls = 0`, zero register spills (`STACK:0 LOC
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen 3.8 Flash-Next` | `FITQ 1.0 4.50 bpw` | 142.0 tok/s (`FMAD`) / 110.7 | 1,736.7 tok/s (`C=32`) | 11,263 tok/s (`4K`, 0 `cuBLASLt`) | 129.0 tok/s (`DSpark`) |
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen4-35B-A3B` | `BF16` / `FITQ 1.0 4.50 bpw` | 96.7 / 63.5 tok/s | 340.8 (`C=16`) / 1,312.5 tok/s (`C=32`) | 3,400 / 3,678 tok/s (`3.3K`) | — (`1.05M / 5.16M` KV) |
 
-Ready-to-run `Muse-Glimmer 1.5 30B` checkpoints: `FITQ 2.0` 8 GB `t2` + `DFlash-2` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning)) and `FITQ 1.0` suite `t4`/`t3`/`t2` + `vision_t4` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning)). Full engine version history (`v0.87`–`v0.92.1`), concurrency sweeps, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Ready-to-run `Muse-Glimmer 1.5 30B` checkpoints: `FITQ 2.0` 8 GB `t2` + `DFlash-2` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning)) and `FITQ 1.0` suite `t4`/`t3`/`t2` + `vision_t4` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning)). Full engine version history (`v0.87`–`v0.92.2`), concurrency sweeps, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Host gates
 

@@ -1,4 +1,23 @@
-# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.92.1`)
+# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.92.2`)
+
+## `v0.92.2` — 8 GB Planner Diagnostics, Windows State-Slot Recycling, and Muse Glimmer 1.5 Reasoning & Effort Fixes
+
+Key fixes since `v0.92.1`:
+- **8 GB planner shortfall diagnostics & `n_pm` auto-fit sync (#1):** enriches `"minimum context and concurrency do not fit"` errors with limiting-rank `min_context`, resident slot breakdown (`active+pm+transit`), required vs. available KV pages/tokens, estimated max `min_context`, fixed/guard MiB, and backend error detail; shrinks unpinned `n_pm` to `0` under `<= 9 GiB` auto-fit and propagates effective `pm_slots` over the 72-byte worker `READY` handshake so gateway admission and semaphore sizing stay synchronized.
+- **Windows 11 NTFS `punch_hole` error 87 cache-starvation fix (#2):** decouples logical state-slot reuse from physical hole-punching in `VramPrefixCache` so dead slots whose reclaim fails are recycled safely on subsequent `SAVE`s without violating the host RAM budget (plus bounded live-eviction fallback when over budget and rate-limited `Puncher` error/recovery logging).
+- **Muse Glimmer 1.5 channel-level `reasoning_tokens` & output hardening (#3):** replaces `</think>`-only counting with a token-level `GlimmerPhase` state machine (`Header`/`SelfReasoning`/`User`/`Commentary`/`Tool`) executed across both `consume_draw` and deferred `finish_text`, aligns streaming/buffered `logprobs` byte spans across suppressed special delimiters and malformed ATEM markup, isolates `LangGuard` to `User`/`Commentary`, fixes exact `to=` recipient parsing, and restricts Glimmer framing to chat requests (`/v1/completions` streaming fixed).
+- **Muse Glimmer 1.5 `reasoning_effort` normalization & direct-answer prefill (#4):** fixes `"off"`/`"none"`/`"minimal"` falling through to strength `512` (`minimal` -> `low(8)`; `"off"`/`"none"` and top-level/nested `enable_thinking=false` disable thinking consistently across Glimmer and ChatML; unknown strings fall back to server defaults), escapes tool names/keys and rejects duplicate `tool_call_id`s, and prefills `<|start|>assistant to=user<|message|>` on plain chat / `json_schema` requests when thinking is disabled (keeping `Reasoning strength: 8.` in-distribution and skipping prefill when `auto_tools` are present).
+
+### Verified Live RTX 3060 (`sm_86`, `FITQ 2.0 t2` + `3L`) & Host Gate Results
+
+| Verification Check | Result | Measured Details |
+|---|---|---|
+| Host & workspace unit tests | **226 / 226 pass** | `cargo test --workspace --lib --bins`, `0` warnings (`hdlab-core` 32, `hdlab-serve` 93+4+2, `hdlab-worker` 95) |
+| #1 8 GB shortfall diagnostics & auto-fit | **pass** | Shortfall reports exact `min_context`, `slots=1+0+1=2`, required/available pages & MiB; `<= 9 GiB` auto-fit adjusts `n_active 8->2`, `n_pm 1->0`, `chunk 1024->256`, `guard 512->320` and serves priority `-10` requests `HTTP 200` |
+| #3 SSE vs. buffered `reasoning_tokens` parity | **pass** | Exact match (`completion_tokens=18`, `reasoning_tokens=7`); `/v1/completions` streaming clean; `lang_guard=hangul` preserves headers; prefix cache hits (`cached_tokens=320`) |
+| #4 Direct-answer prefill A/B (`T=0.0`) | **pass** | `off`/`none`/`enable_thinking=false` -> `rt=0`; code trace `[6, 2, 10, 3]` in `13 tok (rt=0)` vs. `low 142 tok (rt=120)` / `medium 211 tok (rt=189)`; Korean QA in `29 tok (rt=0)` vs. `low 123 tok (rt=72)` / `medium 350 tok (rt=301)`; `auto_tools` + `off` invokes tool cleanly (`finish=tool_calls`); `json_schema` streams valid JSON (`rt=0`) |
+
+---
 
 ## `v0.92.1` — 8 GB Auto-Fit, Compact `FITQ 2.0` Profiles & Windows 11 Stability Hardening
 

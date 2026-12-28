@@ -1,26 +1,99 @@
 use super::*;
 
-fn parse_atem_block(src: &str) -> Option<(String, String)> {
-    let inv = src.find("<atem:invoke name=\"")?;
-    let rest = &src[inv + "<atem:invoke name=\"".len()..];
-    let q = rest.find('"')?;
-    let name = rest[..q].to_owned();
-    let mut map = serde_json::Map::new();
-    let mut cur = &rest[q..];
-    while let Some(ps) = cur.find("<atem:parameter name=\"") {
-        let after = &cur[ps + "<atem:parameter name=\"".len()..];
-        let pq = after.find('"')?;
-        let key = after[..pq].to_owned();
-        let gt = after[pq..].find('>')? + pq + 1;
-        let val_start = &after[gt..];
-        let pe = val_start.find("</atem:parameter>")?;
-        let raw_val = &val_start[..pe];
-        let val = serde_json::from_str::<Value>(raw_val)
-            .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
-        map.insert(key, val);
-        cur = &val_start[pe + "</atem:parameter>".len()..];
+fn parse_glimmer_recipient(hdr: &str) -> Option<&str> {
+    let idx = hdr.rfind("to=")?;
+    let rest = &hdr[idx + 3..];
+    let recip = rest.split_whitespace().next().unwrap_or("");
+    (!recip.is_empty()).then_some(recip)
+}
+
+fn parse_atem_blocks(r: &Prepared, src: &str) -> (Vec<(String, String)>, Vec<(usize, usize)>) {
+    let mut calls = Vec::new();
+    let mut malformed = Vec::new();
+    let mut scan = src;
+    while let Some(inv) = scan.find("<atem:invoke name=\"") {
+        let base = src.len() - scan.len();
+        let inv_abs = base + inv;
+        let rest = &scan[inv + "<atem:invoke name=\"".len()..];
+        let Some(q) = rest.find('"') else {
+            malformed.push((inv_abs, src.len()));
+            scan = "";
+            break;
+        };
+        let name = rest[..q].to_owned();
+        let after_name = &rest[q..];
+        let Some(inv_gt) = after_name.find('>') else {
+            malformed.push((inv_abs, src.len()));
+            scan = "";
+            break;
+        };
+        let body_start = &after_name[inv_gt + 1..];
+        // Require closing </atem:invoke> so truncated tool calls are not emitted with partial args.
+        let Some(inv_end) = body_start.find("</atem:invoke>") else {
+            malformed.push((inv_abs, src.len()));
+            scan = "";
+            break;
+        };
+        let body = &body_start[..inv_end];
+        let props = r.tool_properties.get(&name);
+        let mut map = serde_json::Map::new();
+        let mut cur = body;
+        let mut valid = true;
+        while let Some(ps) = cur.find("<atem:parameter name=\"") {
+            let after = &cur[ps + "<atem:parameter name=\"".len()..];
+            let Some(pq) = after.find('"') else {
+                valid = false;
+                break;
+            };
+            let key = after[..pq].to_owned();
+            let Some(rel_gt) = after[pq..].find('>') else {
+                valid = false;
+                break;
+            };
+            let val_start = &after[pq + rel_gt + 1..];
+            let Some(pe) = val_start.find("</atem:parameter>") else {
+                valid = false;
+                break;
+            };
+            let raw_val = &val_start[..pe];
+            let prefers_string = props
+                .and_then(|p| p.get(&key))
+                .is_some_and(|schema| schema_prefers_string(schema, raw_val));
+            let val = if prefers_string {
+                Value::String(raw_val.to_owned())
+            } else {
+                match serde_json::from_str::<Value>(raw_val.trim()) {
+                    Ok(
+                        v @ (Value::Object(_)
+                        | Value::Array(_)
+                        | Value::Number(_)
+                        | Value::Bool(_)
+                        | Value::Null),
+                    ) => v,
+                    _ => Value::String(raw_val.to_owned()),
+                }
+            };
+            map.insert(key, val);
+            cur = &val_start[pe + "</atem:parameter>".len()..];
+        }
+        let next_scan = &body_start[inv_end + "</atem:invoke>".len()..];
+        let inv_close_abs = src.len() - next_scan.len();
+        if valid && !name.is_empty() {
+            calls.push((name, Value::Object(map).to_string()));
+        } else {
+            malformed.push((inv_abs, inv_close_abs));
+        }
+        scan = next_scan;
     }
-    Some((name, Value::Object(map).to_string()))
+    let mut rem = scan.trim_start();
+    if let Some(after_close) = rem.strip_prefix("</atem:function_calls>") {
+        rem = after_close.trim_start();
+    }
+    if !rem.trim().is_empty() {
+        let abs = src.len() - rem.len();
+        malformed.push((abs, src.len()));
+    }
+    (calls, malformed)
 }
 
 use axum::response::sse::{Event, Sse};
@@ -93,7 +166,7 @@ fn completion_label(b: &[u8]) -> String {
 }
 
 struct QueuedDraw {
-    draw: Draw,
+    draw: Option<Draw>,
     span: usize,
 }
 
@@ -114,34 +187,67 @@ struct OutputState {
     visible: usize,
     glimmer_buf: String,
     glimmer_channel: u8, // 0=header, 1=self(reasoning), 2=user/commentary(content), 3=tool
+    glimmer_turn_start: usize,
+    suppressed_ranges: VecDeque<(usize, usize)>,
 }
 impl OutputState {
+    fn suppress_range(&mut self, start: usize, end: usize) {
+        if start < end {
+            self.suppressed_ranges.push_back((start, end));
+        }
+    }
+
     fn record_decoded(&mut self, vocab: &Vocabulary, draw: Option<Draw>, decoded: &str) {
-        if let Some(draw) = draw
-            && !vocab.is_suppressed_special(draw.token)
-        {
-            self.pending_draws.push(draw);
-        }
-        if decoded.is_empty() || self.pending_draws.is_empty() {
-            return;
-        }
-        // Preserve raw spans from the right. The first draw absorbs any
-        // difference caused by decoder replacement or normalization.
-        let start = self.draws.len();
-        self.draws.extend(
-            self.pending_draws
-                .drain(..)
-                .map(|draw| QueuedDraw { draw, span: 0 }),
-        );
-        let mut remaining = decoded.len();
-        for queued in self.draws.iter_mut().skip(start + 1).rev() {
-            let len = token_bytes(vocab, queued.draw.token).len();
-            if len <= remaining {
-                queued.span = len;
-                remaining -= len;
+        let mut special_span = 0usize;
+        if let Some(draw) = draw {
+            if vocab.is_suppressed_special(draw.token) {
+                if !decoded.is_empty() {
+                    special_span = if self.pending_draws.is_empty() {
+                        decoded.len()
+                    } else {
+                        let tb = token_bytes(vocab, draw.token);
+                        let tag_bytes = vocab
+                            .glimmer_control_tag(draw.token)
+                            .map(str::as_bytes)
+                            .unwrap_or(tb);
+                        if !tag_bytes.is_empty() && decoded.as_bytes().ends_with(tag_bytes) {
+                            tag_bytes.len()
+                        } else if !tb.is_empty() && decoded.as_bytes().ends_with(tb) {
+                            tb.len()
+                        } else {
+                            0
+                        }
+                    };
+                }
+            } else {
+                self.pending_draws.push(draw);
             }
         }
-        self.draws[start].span = remaining;
+        let prefix_len = decoded.len() - special_span;
+        if (prefix_len > 0 || special_span > 0) && !self.pending_draws.is_empty() {
+            // Preserve raw spans from the right. The first draw absorbs any
+            // difference caused by decoder replacement or normalization.
+            let start = self.draws.len();
+            self.draws.extend(self.pending_draws.drain(..).map(|draw| QueuedDraw {
+                draw: Some(draw),
+                span: 0,
+            }));
+            let mut remaining = prefix_len;
+            for queued in self.draws.iter_mut().skip(start + 1).rev() {
+                let len = token_bytes(vocab, queued.draw.as_ref().unwrap().token).len();
+                if len <= remaining {
+                    queued.span = len;
+                    remaining -= len;
+                }
+            }
+            self.draws[start].span = remaining;
+        }
+        if special_span > 0 {
+            self.draws.push_back(QueuedDraw {
+                draw: None,
+                span: special_span,
+            });
+        }
     }
 
     fn logs(&mut self, r: &Prepared, vocab: &Vocabulary, length: usize) -> Value {
@@ -161,9 +267,27 @@ impl OutputState {
             if queued.span > end - self.visible {
                 break;
             }
-            offsets.push(self.visible);
-            self.visible += queued.span;
-            scores.push(self.draws.pop_front().unwrap().draw);
+            let offset = self.visible;
+            let next = offset + queued.span;
+            self.visible = next;
+            let draw = self.draws.pop_front().unwrap().draw;
+            while self
+                .suppressed_ranges
+                .front()
+                .is_some_and(|&(_, sup_end)| sup_end <= offset)
+            {
+                self.suppressed_ranges.pop_front();
+            }
+            let suppressed = self.suppressed_ranges.front().is_some_and(
+                |&(sup_start, sup_end)| {
+                    (offset < sup_end && next > sup_start)
+                        || (offset == next && offset >= sup_start && offset < sup_end)
+                },
+            );
+            if !suppressed && let Some(draw) = draw {
+                offsets.push(offset);
+                scores.push(draw);
+            }
         }
         if r.chat {
             let content:Vec<_>=scores.iter().map(|d|{
@@ -243,7 +367,13 @@ impl OutputState {
         }
         out
     }
-    fn process_glimmer_text(&mut self, id: u64, raw: &str, flush_end: bool) -> Vec<(Value, usize)> {
+    fn process_glimmer_text(
+        &mut self,
+        r: &Prepared,
+        id: u64,
+        raw: &str,
+        flush_end: bool,
+    ) -> Vec<(Value, usize)> {
         let mut deltas = Vec::new();
         self.glimmer_buf.push_str(raw);
         loop {
@@ -252,19 +382,24 @@ impl OutputState {
                     let hdr = self.glimmer_buf[..mpos].to_owned();
                     let rest = self.glimmer_buf[mpos + "<|message|>".len()..].to_owned();
                     self.glimmer_buf = rest;
-                    if hdr.contains("to=self") {
-                        self.glimmer_channel = 1;
-                    } else if hdr.contains("to=user") || hdr.contains("to=commentary") {
-                        self.glimmer_channel = 2;
-                    } else {
-                        self.glimmer_channel = 3;
-                    }
+                    self.glimmer_channel = match parse_glimmer_recipient(&hdr) {
+                        Some("self") => 1,
+                        Some("user") | Some("commentary") | None => 2,
+                        Some(_) => 3,
+                    };
                     continue;
                 }
                 if flush_end && !self.glimmer_buf.is_empty() {
                     let text = std::mem::take(&mut self.glimmer_buf);
-                    self.visible_content.push_str(&text);
-                    deltas.push((json!({"content": text}), self.raw_len));
+                    let trimmed = text.trim_start();
+                    // Do not leak truncated protocol headers (e.g. "<|start|>assistant to=se")
+                    // into visible content when generation hits max_tokens mid-header.
+                    if !(trimmed.starts_with("<|start|>") || trimmed.starts_with("to=")) {
+                        self.visible_content.push_str(&text);
+                        deltas.push((json!({"content": text}), self.raw_len));
+                    } else {
+                        self.suppress_range(self.glimmer_turn_start, self.raw_len);
+                    }
                 }
                 break;
             }
@@ -276,6 +411,7 @@ impl OutputState {
                 (None, Some(b)) => Some((b, 7usize)),
                 (None, None) => None,
             };
+            let chunk_start = self.raw_len.saturating_sub(self.glimmer_buf.len());
             let (chunk, closed) = if let Some((pos, elen)) = end {
                 let c = self.glimmer_buf[..pos].to_owned();
                 let rest = self.glimmer_buf[pos + elen..].to_owned();
@@ -300,35 +436,55 @@ impl OutputState {
                 self.glimmer_buf = rest;
                 (c, false)
             };
+            let emit_end = self.raw_len.saturating_sub(self.glimmer_buf.len());
             if !chunk.is_empty() {
                 if self.glimmer_channel == 1 {
                     self.reasoning.push_str(&chunk);
-                    deltas.push((json!({"reasoning_content": chunk}), self.raw_len));
+                    deltas.push((json!({"reasoning_content": chunk}), emit_end));
                 } else if self.glimmer_channel == 2 {
                     self.visible_content.push_str(&chunk);
-                    deltas.push((json!({"content": chunk}), self.raw_len));
+                    deltas.push((json!({"content": chunk}), emit_end));
                 } else if self.glimmer_channel == 3 {
-                    // Parse simple <atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke>
-                    if let Some((name, args)) = parse_atem_block(&chunk) {
-                        let idx = self.parsed_tools.len();
-                        self.parsed_tools.push((name.clone(), args.clone()));
-                        deltas.push((
-                            json!({"tool_calls": [{
-                                "index": idx,
-                                "id": format!("call_{id:x}_{idx}"),
-                                "type": "function",
-                                "function": {"name": name, "arguments": args}
-                            }]}),
-                            self.raw_len,
-                        ));
-                    } else {
+                    let (parsed, malformed) = parse_atem_blocks(r, &chunk);
+                    if !parsed.is_empty() {
+                        for (s, e) in malformed {
+                            let end_pos = if e >= chunk.len() {
+                                emit_end
+                            } else {
+                                chunk_start + e
+                            };
+                            self.suppress_range(chunk_start + s, end_pos);
+                        }
+                        for (name, args) in parsed {
+                            let idx = self.parsed_tools.len();
+                            self.parsed_tools.push((name.clone(), args.clone()));
+                            deltas.push((
+                                json!({"tool_calls": [{
+                                    "index": idx,
+                                    "id": format!("call_{id:x}_{idx}"),
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": args}
+                                }]}),
+                                emit_end,
+                            ));
+                        }
+                    } else if {
+                        let t = chunk.trim_start();
+                        !(t.contains("<atem:")
+                            || (!t.is_empty() && "<atem:function_calls>".starts_with(t)))
+                    } {
                         self.visible_content.push_str(&chunk);
-                        deltas.push((json!({"content": chunk}), self.raw_len));
+                        deltas.push((json!({"content": chunk}), emit_end));
+                    } else {
+                        // Suppress incomplete or malformed ATEM tool-call markup from both
+                        // visible content and logprobs.
+                        self.suppress_range(self.glimmer_turn_start, emit_end);
                     }
                 }
             }
             if closed {
                 self.glimmer_channel = 0;
+                self.glimmer_turn_start = emit_end;
             } else {
                 break;
             }
@@ -447,7 +603,7 @@ impl OutputState {
             return self.process_gemma4_text(raw, flush_end);
         }
         if r.muse_glimmer {
-            return self.process_glimmer_text(id, raw, flush_end);
+            return self.process_glimmer_text(r, id, raw, flush_end);
         }
         let mut deltas = Vec::new();
         let mut content_part = String::new();
@@ -615,14 +771,33 @@ impl OutputState {
         }
         if flush_end {
             // raw_len counts only bytes released by the stop matcher.
-            if self.visible < self.raw_len && !self.draws.is_empty() {
-                chunks.push((json!({}), self.logs(r, vocab, self.raw_len - self.visible)));
+            if self.visible < self.raw_len && self.draws.iter().any(|q| q.draw.is_some()) {
+                let logs = self.logs(r, vocab, self.raw_len - self.visible);
+                let has_scores = logs
+                    .get("content")
+                    .or_else(|| logs.get("tokens"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if has_scores {
+                    chunks.push((json!({}), logs));
+                }
             }
             self.draws.clear();
             self.pending_draws.clear();
+            self.suppressed_ranges.clear();
         }
         chunks
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GlimmerPhase {
+    #[default]
+    Header,
+    SelfReasoning,
+    User,
+    Commentary,
+    Tool,
 }
 
 // Formatting may lag a verified chain. Track the delimiter as each token
@@ -630,11 +805,275 @@ impl OutputState {
 #[derive(Default)]
 struct ReasoningUsage {
     gemma4: bool,
+    muse_glimmer: bool,
+    glimmer_has_special_tags: bool,
     active: bool,
     matched: usize,
     tokens: usize,
+    glimmer_phase: GlimmerPhase,
+    glimmer_header: String,
+    glimmer_tail: String,
+    glimmer_pending_tokens: usize,
+    glimmer_deferred: Vec<(bool, usize)>,
 }
 impl ReasoningUsage {
+    fn new(
+        vocab: &Vocabulary,
+        thinking_enabled: bool,
+        gemma4: bool,
+        muse_glimmer: bool,
+        glimmer_prefilled_user: bool,
+    ) -> Self {
+        let glimmer_has_special_tags = muse_glimmer
+            && vocab
+                .tokenizer
+                .token_to_id("<|message|>")
+                .is_some_and(|id| vocab.glimmer_control_tag(id) == Some("<|message|>"))
+            && vocab
+                .tokenizer
+                .token_to_id("<|eom|>")
+                .is_some_and(|id| vocab.glimmer_control_tag(id) == Some("<|eom|>"));
+        Self {
+            gemma4,
+            muse_glimmer,
+            glimmer_has_special_tags,
+            active: !muse_glimmer && thinking_enabled,
+            matched: 0,
+            tokens: 0,
+            glimmer_phase: if muse_glimmer && glimmer_prefilled_user {
+                GlimmerPhase::User
+            } else {
+                GlimmerPhase::Header
+            },
+            glimmer_header: String::new(),
+            glimmer_tail: String::new(),
+            glimmer_pending_tokens: 0,
+            glimmer_deferred: Vec::new(),
+        }
+    }
+
+    fn total_tokens(&self) -> usize {
+        self.tokens
+            + self.glimmer_pending_tokens
+            + self
+                .glimmer_deferred
+                .iter()
+                .filter(|&&(is_self, _)| is_self)
+                .count()
+    }
+
+    fn allow_lang_guard(&self) -> bool {
+        if self.muse_glimmer {
+            matches!(
+                self.glimmer_phase,
+                GlimmerPhase::User | GlimmerPhase::Commentary
+            )
+        } else {
+            !self.active
+        }
+    }
+
+    fn transition_glimmer_header(&mut self) {
+        self.glimmer_phase = match parse_glimmer_recipient(&self.glimmer_header) {
+            Some("self") => GlimmerPhase::SelfReasoning,
+            Some("user") => GlimmerPhase::User,
+            Some("commentary") => GlimmerPhase::Commentary,
+            Some(_) => GlimmerPhase::Tool,
+            None => GlimmerPhase::User,
+        };
+        self.glimmer_header.clear();
+    }
+
+    fn consume_token(&mut self, vocab: &Vocabulary, token: u32, text: &str) {
+        if !self.muse_glimmer {
+            self.consume(text);
+            return;
+        }
+        if self.glimmer_has_special_tags {
+            match vocab.glimmer_control_tag(token) {
+                Some("<|start|>") => {
+                    if self.glimmer_phase == GlimmerPhase::Header {
+                        self.glimmer_header.clear();
+                    }
+                }
+                Some("<|message|>") => {
+                    if self.glimmer_phase == GlimmerPhase::Header {
+                        self.transition_glimmer_header();
+                    }
+                }
+                Some("<|eom|>") | Some("<|eot|>") => {
+                    self.glimmer_phase = GlimmerPhase::Header;
+                    self.glimmer_header.clear();
+                }
+                _ => match self.glimmer_phase {
+                    GlimmerPhase::Header => {
+                        if self.glimmer_header.len() < 512 {
+                            self.glimmer_header.push_str(text);
+                        }
+                    }
+                    GlimmerPhase::SelfReasoning => {
+                        self.tokens += 1;
+                    }
+                    GlimmerPhase::User | GlimmerPhase::Commentary | GlimmerPhase::Tool => {}
+                },
+            }
+            return;
+        }
+        // Fallback for mock/byte-level tokenizers where Glimmer control markers
+        // are tokenized as ordinary text rather than added special tokens.
+        // Any token buffered inside IncrementalDecoder (whether in Header or
+        // SelfReasoning, e.g. split UTF-8 or mixed delimiter+incomplete UTF-8)
+        // is tracked with its byte length until decoding flushes.
+        if text.is_empty() {
+            if !vocab.is_suppressed_special(token) {
+                self.glimmer_deferred.push((
+                    self.glimmer_phase == GlimmerPhase::SelfReasoning,
+                    token_bytes(vocab, token).len(),
+                ));
+            }
+            return;
+        }
+        let prev_len = self.glimmer_tail.len();
+        self.glimmer_tail.push_str(text);
+        let total_len = self.glimmer_tail.len();
+        // Map each token in this decoded batch (deferred tokens + current token)
+        // to its byte span inside [prev_len, total_len) from the right, matching
+        // OutputState::record_decoded.
+        let batch_len = self.glimmer_deferred.len() + 1;
+        let mut spans = vec![(prev_len, total_len); batch_len];
+        if batch_len > 1 {
+            let mut end = total_len;
+            let cur_len = token_bytes(vocab, token).len();
+            let cur_start = end.saturating_sub(cur_len).max(prev_len);
+            spans[batch_len - 1] = (cur_start, end);
+            end = cur_start;
+            for i in (1..batch_len - 1).rev() {
+                let len = self.glimmer_deferred[i].1;
+                let start = end.saturating_sub(len).max(prev_len);
+                spans[i] = (start, end);
+                end = start;
+            }
+            spans[0] = (prev_len, end);
+            self.glimmer_deferred.clear();
+        }
+        let mut counted = vec![false; batch_len];
+        let mut consumed = 0usize;
+        let mut prior_pending = std::mem::take(&mut self.glimmer_pending_tokens);
+        loop {
+            if self.glimmer_phase == GlimmerPhase::Header {
+                if let Some(pos) = self.glimmer_tail.find("<|message|>") {
+                    let hdr = &self.glimmer_tail[..pos];
+                    if self.glimmer_header.len() < 512 {
+                        self.glimmer_header.push_str(hdr);
+                    }
+                    let drained = pos + "<|message|>".len();
+                    self.glimmer_tail.drain(..drained);
+                    consumed += drained;
+                    self.transition_glimmer_header();
+                    continue;
+                }
+                let hold = "<|message|>".len() - 1;
+                if self.glimmer_tail.len() > hold {
+                    let mut cut = self.glimmer_tail.len() - hold;
+                    while cut > 0 && !self.glimmer_tail.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    if cut > 0 {
+                        if self.glimmer_header.len() < 512 {
+                            self.glimmer_header.push_str(&self.glimmer_tail[..cut]);
+                        }
+                        self.glimmer_tail.drain(..cut);
+                    }
+                }
+                break;
+            }
+            let end_pos = match (
+                self.glimmer_tail.find("<|eom|>"),
+                self.glimmer_tail.find("<|eot|>"),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(pos) = end_pos {
+                if self.glimmer_phase == GlimmerPhase::SelfReasoning {
+                    let span_start = consumed;
+                    let span_end = consumed + pos;
+                    if pos > 0 {
+                        if span_start < prev_len {
+                            self.tokens += prior_pending;
+                        }
+                        for (idx, &(s, e)) in spans.iter().enumerate() {
+                            if s < span_end && e > span_start {
+                                counted[idx] = true;
+                            }
+                        }
+                    }
+                    prior_pending = 0;
+                }
+                let drained = pos + 7;
+                self.glimmer_tail.drain(..drained);
+                consumed += drained;
+                self.glimmer_phase = GlimmerPhase::Header;
+                self.glimmer_header.clear();
+                continue;
+            }
+            if self.glimmer_phase == GlimmerPhase::SelfReasoning {
+                let pending_delim = (1..7)
+                    .rev()
+                    .find(|&n| {
+                        self.glimmer_tail.ends_with(&"<|eom|>"[..n])
+                            || self.glimmer_tail.ends_with(&"<|eot|>"[..n])
+                    })
+                    .unwrap_or(0);
+                let payload_end = self.glimmer_tail.len() - pending_delim;
+                let payload_abs_start = consumed;
+                let payload_abs_end = consumed + payload_end;
+                if payload_end > 0 {
+                    if payload_abs_start < prev_len {
+                        self.tokens += prior_pending;
+                        prior_pending = 0;
+                    }
+                    for (idx, &(s, e)) in spans.iter().enumerate() {
+                        if s < payload_abs_end && e > payload_abs_start {
+                            counted[idx] = true;
+                        }
+                    }
+                    self.glimmer_tail.drain(..payload_end);
+                }
+                let delim_abs_start = payload_abs_end;
+                let delim_abs_end = consumed + payload_end + pending_delim;
+                if pending_delim > 0 {
+                    let mut new_pending = if delim_abs_start < prev_len {
+                        prior_pending
+                    } else {
+                        0
+                    };
+                    for (idx, &(s, e)) in spans.iter().enumerate() {
+                        if !counted[idx] && s < delim_abs_end && e > delim_abs_start {
+                            new_pending += 1;
+                        }
+                    }
+                    self.glimmer_pending_tokens = new_pending;
+                }
+                break;
+            }
+            let hold = 6usize;
+            if self.glimmer_tail.len() > hold {
+                let mut cut = self.glimmer_tail.len() - hold;
+                while cut > 0 && !self.glimmer_tail.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                if cut > 0 {
+                    self.glimmer_tail.drain(..cut);
+                }
+            }
+            break;
+        }
+        self.tokens += counted.into_iter().filter(|&c| c).count();
+    }
+
     fn consume(&mut self, text: &str) {
         if !self.active {
             return;
@@ -815,6 +1254,15 @@ impl Generation {
         );
         let in_thinking = r.thinking_enabled;
         let gemma4 = r.gemma4;
+        let muse_glimmer = r.muse_glimmer;
+        let glimmer_prefilled_user = r.glimmer_prefilled_user;
+        let reasoning_usage = ReasoningUsage::new(
+            &gateway.0.model.vocab,
+            in_thinking,
+            gemma4,
+            muse_glimmer,
+            glimmer_prefilled_user,
+        );
         Self {
             decode_lease: None,
             gateway,
@@ -841,18 +1289,19 @@ impl Generation {
             pipe: PipeLease::default(),
             generated: 0,
             cached_tokens: admission.restored,
-            reasoning_usage: ReasoningUsage {
-                active: in_thinking,
-                gemma4,
-                ..Default::default()
-            },
+            reasoning_usage,
             draft_accepted: 0,
             draft_proposed: 0,
             pending_chunks: VecDeque::new(),
             released: false,
             timing,
             output: OutputState {
-                in_reasoning: in_thinking && !gemma4,
+                in_reasoning: in_thinking && !gemma4 && !muse_glimmer,
+                glimmer_channel: if muse_glimmer && glimmer_prefilled_user {
+                    2
+                } else {
+                    0
+                },
                 ..Default::default()
             },
             content: String::new(),
@@ -905,7 +1354,7 @@ impl Generation {
                 "cached_tokens": self.cached_tokens
             },
             "completion_tokens_details": {
-                "reasoning_tokens": self.reasoning_usage.tokens
+                "reasoning_tokens": self.reasoning_usage.total_tokens()
             }
         })
     }
@@ -1063,7 +1512,7 @@ impl Generation {
             }
         }
         if let Some(guard) = &self.r.guard
-            && !self.reasoning_usage.active
+            && self.reasoning_usage.allow_lang_guard()
             && self.r.grammar.is_none()
         {
             let model = &self.gateway.0.model;
@@ -1312,14 +1761,14 @@ impl Generation {
         }
         let mut mask = if let Some(grammar) = &mut self.r.grammar {
             grammar.mask()?
-        } else if self.r.guard.is_some() && !self.reasoning_usage.active {
+        } else if self.r.guard.is_some() && self.reasoning_usage.allow_lang_guard() {
             vec![u32::MAX; model.vocab.bytes.len().div_ceil(32)]
         } else {
             Vec::new()
         };
         if !mask.is_empty() {
             if let Some(guard) = &self.r.guard
-                && !self.reasoning_usage.active
+                && self.reasoning_usage.allow_lang_guard()
                 && self.r.grammar.is_none()
             {
                 model
@@ -1457,7 +1906,11 @@ impl Generation {
         if let Some(g) = &mut self.r.guard
             && !model.eos.contains(&token)
         {
-            g.advance_generation(bytes, self.r.grammar.is_some(), self.reasoning_usage.active)?
+            g.advance_generation(
+                bytes,
+                self.r.grammar.is_some(),
+                !self.reasoning_usage.allow_lang_guard(),
+            )?
         }
         if !model.live {
             self.counts[token as usize] += 1;
@@ -1487,7 +1940,8 @@ impl Generation {
             )?
             .unwrap_or_default();
         self.output.record_decoded(&model.vocab, draw, &text);
-        self.reasoning_usage.consume(&text);
+        self.reasoning_usage
+            .consume_token(&model.vocab, token, &text);
         let mut piece = self.r.stop.push(text.as_bytes())?;
         let complete = if model.live {
             self.r
@@ -1539,6 +1993,8 @@ impl Generation {
             .unwrap_or_default();
         self.output
             .record_decoded(&self.gateway.0.model.vocab, draw, &text);
+        self.reasoning_usage
+            .consume_token(&self.gateway.0.model.vocab, token, &text);
         self.content.push_str(&text);
         Ok(text)
     }
@@ -2980,7 +3436,6 @@ mod tests {
 mod glimmer_response_tests {
     use super::*;
     use crate::request;
-    use crate::vision::Bounds;
     #[test]
     fn muse_glimmer_channel_and_atem() {
         let bytes = Vocabulary::byte_level()
@@ -2997,7 +3452,8 @@ mod glimmer_response_tests {
             "reasoning_effort": "high"
         }))
         .unwrap();
-        let prep = request::prepare(req, true, &model, Bounds::default(), 2048).unwrap();
+        let prep =
+            request::prepare(req, true, &model, crate::vision::Bounds::default(), 2048).unwrap();
         assert!(prep.muse_glimmer && prep.thinking_enabled);
         let prompt_str = model.vocab.tokenizer.decode(&prep.prompt, false).unwrap();
         assert!(prompt_str.contains("Reasoning strength: 256."));
@@ -3068,7 +3524,8 @@ mod glimmer_response_tests {
             "reasoning_effort": "medium"
         }))
         .unwrap();
-        let prep = request::prepare(req, true, &model, Bounds::default(), 2048).unwrap();
+        let prep =
+            request::prepare(req, true, &model, crate::vision::Bounds::default(), 2048).unwrap();
         assert!(prep.muse_glimmer);
 
         let raw = " to=self<|message|>inner thought<|eom|><|start|>assistant to=user<|message|>final answer<|eot|>";
@@ -3283,6 +3740,360 @@ mod deepseek_tests {
             }
             o.process_deepseek(true, 1, "", true);
             assert_eq!(o.visible_content, s);
+        }
+    }
+
+    #[test]
+    fn glimmer_reasoning_usage_tracks_channels_across_thinking_modes_and_multi_self() {
+        let mut spec: Value = serde_json::from_str(
+            &Vocabulary::byte_level()
+                .unwrap()
+                .tokenizer
+                .to_string(false)
+                .unwrap(),
+        )
+        .unwrap();
+        let base_id = spec["added_tokens"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t["id"].as_u64())
+                    .max()
+                    .unwrap_or(255)
+                    + 1
+            })
+            .unwrap_or(256);
+        let added = spec["added_tokens"].as_array_mut().unwrap();
+        for (i, tok) in ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+            .iter()
+            .enumerate()
+        {
+            added.push(json!({
+                "id": base_id + i as u64,
+                "content": tok,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+        }
+        let bytes = serde_json::to_string(&spec).unwrap();
+        let cfg = json!({"chat_template": "<|start|>system<|message|>Reasoning strength: {{ reasoning_effort }}.<|eot|><|start|>assistant"});
+        let model = Model::from_bytes("muse-glimmer-1.5".into(), bytes.as_bytes(), &cfg).unwrap();
+
+        // Sequence with TWO self segments + commentary + tool + user + EOT.
+        let raw = " to=self<|message|>abc<|eom|><|start|>assistant to=commentary<|message|>wait<|eom|><|start|>assistant to=self_check<|message|><atem:function_calls><atem:invoke name=\"self_check\"><atem:parameter name=\"id\">123</atem:parameter></atem:invoke></atem:function_calls><|eom|><|start|>assistant to=self<|message|>xy<|eom|><|start|>assistant to=user<|message|>42<|eot|>";
+        let ids = model
+            .vocab
+            .tokenizer
+            .encode(raw, false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        let eot = model.vocab.tokenizer.token_to_id("<|eot|>").unwrap();
+
+        // Both thinking_enabled=true and thinking_enabled=false must report exact 5 self tokens ("abc" + "xy").
+        for thinking in [true, false] {
+            let mut dec = IncrementalDecoder::default();
+            let mut usage = ReasoningUsage::new(&model.vocab, thinking, false, true, false);
+            assert!(!usage.allow_lang_guard(), "guard must not run on Glimmer header");
+            let mut saw_user_guard = false;
+            for &id in &ids {
+                if id == eot {
+                    break;
+                }
+                let text = dec
+                    .push_with_specials(&model.vocab, id, true)
+                    .unwrap()
+                    .unwrap_or_default();
+                usage.consume_token(&model.vocab, id, &text);
+                if usage.glimmer_phase == GlimmerPhase::User {
+                    assert!(usage.allow_lang_guard());
+                    saw_user_guard = true;
+                } else if usage.glimmer_phase == GlimmerPhase::Header
+                    || usage.glimmer_phase == GlimmerPhase::SelfReasoning
+                    || usage.glimmer_phase == GlimmerPhase::Tool
+                {
+                    assert!(!usage.allow_lang_guard());
+                }
+            }
+            assert!(saw_user_guard);
+            assert_eq!(usage.tokens, 5, "thinking={thinking}");
+        }
+
+        // Prefilled user channel starts in User phase and reports 0 reasoning tokens for direct answers.
+        let direct_ids = model
+            .vocab
+            .tokenizer
+            .encode("42<|eot|>", false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        let mut dec = IncrementalDecoder::default();
+        let mut usage = ReasoningUsage::new(&model.vocab, false, false, true, true);
+        assert!(usage.allow_lang_guard());
+        for &id in &direct_ids {
+            if id == eot {
+                break;
+            }
+            let text = dec
+                .push_with_specials(&model.vocab, id, true)
+                .unwrap()
+                .unwrap_or_default();
+            usage.consume_token(&model.vocab, id, &text);
+        }
+        assert_eq!(usage.tokens, 0);
+
+        // Recipient matching must distinguish "self_check" and "user_search" from "self"/"user",
+        // preserve schema string types ("123" stays string), and ignore truncated invokes.
+        let req = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "self_check", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}},
+                {"type": "function", "function": {"name": "user_search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}
+            ],
+            "reasoning_effort": "low"
+        }))
+        .unwrap();
+        let prep =
+            request::prepare(req, true, &model, crate::vision::Bounds::default(), 2048).unwrap();
+        let mut st = OutputState::default();
+        st.process_structured_text(&prep, 1, raw, true);
+        assert_eq!(st.reasoning, "abcxy");
+        assert_eq!(st.visible_content, "wait42");
+        assert_eq!(st.parsed_tools.len(), 1);
+        assert_eq!(st.parsed_tools[0].0, "self_check");
+        let args: Value = serde_json::from_str(&st.parsed_tools[0].1).unwrap();
+        assert_eq!(args["id"], json!("123"));
+
+        // Truncated ATEM block must NOT be emitted as a parsed tool call or leak markup into content,
+        // whether cut off at flush_end OR closed early by <|eom|>.
+        for trunc in [
+            " to=user_search<|message|><atem:function_calls><atem:invoke name=\"user_search\"><atem:parameter name=\"q\">hi",
+            " to=user_search<|message|><atem:function_calls><atem:invoke name=\"user_search\"><atem:parameter name=\"q\">hi<|eom|><|start|>assistant to=user<|message|>ok<|eot|>",
+        ] {
+            let mut st_trunc = OutputState::default();
+            st_trunc.process_structured_text(&prep, 2, trunc, true);
+            assert!(st_trunc.parsed_tools.is_empty());
+            assert!(!st_trunc.visible_content.contains("<atem:"));
+        }
+
+        // Truncated header at max_tokens flush must NOT leak protocol syntax into content.
+        let mut st_hdr = OutputState::default();
+        st_hdr.process_structured_text(&prep, 3, "<|start|>assistant to=se", true);
+        assert!(st_hdr.visible_content.is_empty());
+
+        // Fallback text-mode ReasoningUsage (byte-level tokenizer without special control tags):
+        // handles literal delimiter prefixes ("<"+"x", "<"+"<"+"|eom|>"), multi-token "<|eom|>",
+        // and split multi-byte UTF-8 ("가") without undercounting or overcounting.
+        let fallback_bytes = Vocabulary::byte_level()
+            .unwrap()
+            .tokenizer
+            .to_string(false)
+            .unwrap();
+        let fallback_model =
+            Model::from_bytes("muse-glimmer-1.5".into(), fallback_bytes.as_bytes(), &cfg).unwrap();
+        let fb_raw = " to=self<|message|><x<<|eom|><|start|>assistant to=self<|message|><가<|eom|><|start|>assistant to=user<|message|>ok";
+        // Expected self tokens in byte-level tokenizer:
+        //   "<x<" (3 bytes = 3 tokens) + "<가" (1 + 3 = 4 bytes = 4 tokens) = 7 tokens.
+        let fb_ids = fallback_model
+            .vocab
+            .tokenizer
+            .encode(fb_raw, false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        let mut fb_dec = IncrementalDecoder::default();
+        let mut fb_usage = ReasoningUsage::new(&fallback_model.vocab, true, false, true, false);
+        assert!(!fb_usage.glimmer_has_special_tags);
+        for &id in &fb_ids {
+            let text = fb_dec
+                .push_with_specials(&fallback_model.vocab, id, true)
+                .unwrap()
+                .unwrap_or_default();
+            fb_usage.consume_token(&fallback_model.vocab, id, &text);
+        }
+        assert_eq!(fb_usage.total_tokens(), 7);
+
+        // Streaming logprobs alignment on Glimmer: suppressed special delimiter byte spans
+        // must advance `visible` so held-back bytes in `glimmer_buf` are never scored early.
+        let lp_req = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "logprobs": true,
+            "stream": true,
+            "reasoning_effort": "low"
+        }))
+        .unwrap();
+        let lp_prep =
+            request::prepare(lp_req, true, &model, crate::vision::Bounds::default(), 2048).unwrap();
+        let lp_raw = " to=self<|message|>abc<|eom|><|start|>assistant to=user<|message|>0123456789ABCDEF";
+        let lp_ids = model
+            .vocab
+            .tokenizer
+            .encode(lp_raw, false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        let mut lp_dec = IncrementalDecoder::default();
+        let mut lp_st = OutputState::default();
+        let mut emitted_tokens = Vec::new();
+        for &id in &lp_ids {
+            let text = lp_dec
+                .push_with_specials(&model.vocab, id, true)
+                .unwrap()
+                .unwrap_or_default();
+            lp_st.record_decoded(
+                &model.vocab,
+                Some(Draw {
+                    token: id,
+                    logprob: -0.5,
+                    top: Vec::new(),
+                    next_offset: 0,
+                }),
+                &text,
+            );
+            for (delta, logs) in lp_st.format(&lp_prep, &model.vocab, 9, &text, false) {
+                if let Some(arr) = logs["content"].as_array() {
+                    for entry in arr {
+                        emitted_tokens.push(entry["token"].as_str().unwrap().to_owned());
+                    }
+                }
+                // While streaming user text, trailing lookbehind bytes held in glimmer_buf
+                // must NOT have been scored yet.
+                if let Some(c) = delta["content"].as_str()
+                    && !c.is_empty()
+                {
+                    assert!(!emitted_tokens.iter().any(|t| t == "F"));
+                }
+            }
+        }
+        for (_, logs) in lp_st.format(&lp_prep, &model.vocab, 9, "", true) {
+            if let Some(arr) = logs["content"].as_array() {
+                for entry in arr {
+                    emitted_tokens.push(entry["token"].as_str().unwrap().to_owned());
+                }
+            }
+        }
+        assert_eq!(lp_st.visible, lp_st.raw_len);
+        assert_eq!(emitted_tokens.last().map(String::as_str), Some("F"));
+        assert!(!emitted_tokens.iter().any(|t| t == "<|message|>" || t == "<|eom|>" || t == "<|start|>"));
+
+        // Mixed deferred delimiter + incomplete UTF-8 token in fallback mode must NOT commit
+        // pending delimiter prefix tokens as reasoning payload, AND a deferred Header token
+        // ending "<|message|>" + incomplete UTF-8 reasoning scalar MUST be counted when decoded.
+        let mut mixed_vocab = Vocabulary::byte_level().unwrap();
+        mixed_vocab.bytes[200] = b"<|message|>\xEA".to_vec();
+        mixed_vocab.bytes[201] = b"\xB0\x80".to_vec();
+        let mut mixed_usage = ReasoningUsage::new(&mixed_vocab, true, false, true, false);
+        mixed_usage.consume_token(&mixed_vocab, b' ' as u32, " to=self");
+        mixed_usage.consume_token(&mixed_vocab, 200, "");
+        mixed_usage.consume_token(&mixed_vocab, 201, "<|message|>가");
+        assert_eq!(mixed_usage.total_tokens(), 2);
+        mixed_usage.consume_token(&mixed_vocab, b'<' as u32, "<");
+        mixed_usage.consume_token(&mixed_vocab, 0xEA, "");
+        mixed_usage.consume_token(&mixed_vocab, 201, "|eom|>가");
+        assert_eq!(mixed_usage.total_tokens(), 2);
+        assert_eq!(mixed_usage.glimmer_phase, GlimmerPhase::Header);
+
+        // Suppressed malformed ATEM markup (including mixed valid + trailing truncated invoke
+        // or short tag prefix "<atem:inv") and truncated headers must NOT leak into either
+        // streaming OR buffered logprobs.
+        for (sup_raw, needle, max_matches) in [
+            (
+                " to=user_search<|message|><atem:function_calls><atem:invoke name=\"user_search\"><atem:parameter name=\"q\">ok</atem:parameter></atem:invoke><atem:invoke name=\"user_search\"><atem:parameter name=\"q\">BADTRAIL<|eom|><|start|>assistant to=user<|message|>Z<|eom|><|start|>assistant to=se",
+                "BADTRAIL",
+                0usize,
+            ),
+            (
+                " to=user_search<|message|><atem:function_calls><atem:invoke name=\"user_search\"><atem:parameter name=\"q\">ok</atem:parameter></atem:invoke><atem:inv<|eom|><|start|>assistant to=user<|message|>Z<|eom|><|start|>assistant to=se",
+                "<atem:inv",
+                1usize,
+            ),
+        ] {
+            let sup_ids = model
+                .vocab
+                .tokenizer
+                .encode(sup_raw, false)
+                .unwrap()
+                .get_ids()
+                .to_vec();
+            for stream in [true, false] {
+                let sup_req = serde_json::from_value(json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "user_search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}],
+                    "logprobs": true,
+                    "stream": stream,
+                    "reasoning_effort": "low"
+                }))
+                .unwrap();
+                let sup_prep =
+                    request::prepare(sup_req, true, &model, crate::vision::Bounds::default(), 2048)
+                        .unwrap();
+                let mut sup_dec = IncrementalDecoder::default();
+                let mut sup_st = OutputState::default();
+                let mut sup_tokens = Vec::new();
+                let mut full = String::new();
+                for &id in &sup_ids {
+                    let text = sup_dec
+                        .push_with_specials(&model.vocab, id, true)
+                        .unwrap()
+                        .unwrap_or_default();
+                    sup_st.record_decoded(
+                        &model.vocab,
+                        Some(Draw {
+                            token: id,
+                            logprob: -0.5,
+                            top: Vec::new(),
+                            next_offset: 0,
+                        }),
+                        &text,
+                    );
+                    if stream {
+                        for (_, logs) in sup_st.format(&sup_prep, &model.vocab, 10, &text, false) {
+                            if let Some(arr) = logs["content"].as_array() {
+                                for entry in arr {
+                                    sup_tokens.push(entry["token"].as_str().unwrap().to_owned());
+                                }
+                            }
+                        }
+                    } else {
+                        full.push_str(&text);
+                    }
+                }
+                if stream {
+                    for (_, logs) in sup_st.format(&sup_prep, &model.vocab, 10, "", true) {
+                        if let Some(arr) = logs["content"].as_array() {
+                            for entry in arr {
+                                sup_tokens.push(entry["token"].as_str().unwrap().to_owned());
+                            }
+                        }
+                    }
+                } else {
+                    let _ = sup_st.process_structured_text(&sup_prep, 10, &full, true);
+                    let logs = sup_st.logs(&sup_prep, &model.vocab, full.len());
+                    if let Some(arr) = logs["content"].as_array() {
+                        for entry in arr {
+                            sup_tokens.push(entry["token"].as_str().unwrap().to_owned());
+                        }
+                    }
+                }
+                let joined: String = sup_tokens.concat();
+                assert_eq!(sup_st.parsed_tools.len(), 1, "stream={stream}");
+                assert_eq!(
+                    joined.matches(needle).count(),
+                    max_matches,
+                    "stream={stream} leaked malformed trailing ATEM logprobs ({needle}): {joined}"
+                );
+                assert!(
+                    !joined.contains("to=se"),
+                    "stream={stream} leaked truncated header logprobs: {joined}"
+                );
+                assert!(
+                    joined.contains('Z'),
+                    "stream={stream} missing valid content logprob: {joined}"
+                );
+            }
         }
     }
 }

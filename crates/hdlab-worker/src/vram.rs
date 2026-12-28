@@ -122,6 +122,19 @@ impl VramPrefixCache {
     pub(super) fn state_ram_occupied_bytes(&self) -> u64 {
         (self.state_ram_active_slots() as u64).saturating_mul(self.state_ram_slot_bytes)
     }
+    /// Recycle an already-dead (unreclaimed dirty) slot when OS hole-punching
+    /// fails (e.g. Windows NTFS `FSCTL_SET_ZERO_DATA` error 87 on active views).
+    /// Moving a slot from `dead_state_slots` to `saving_state_slots` keeps
+    /// `state_ram_occupied_bytes()` unchanged so budget bounds still hold.
+    pub(super) fn try_recycle_dead_slot(&mut self, state_budget: u64) -> Option<u32> {
+        if self.state_ram_occupied_bytes() > state_budget {
+            return None;
+        }
+        let slot = self.dead_state_slots.pop()?;
+        self.saving_state_slots += 1;
+        self.refresh_state_stats();
+        Some(slot)
+    }
     fn refresh_state_stats(&mut self) {
         let active = self.state_ram_active_slots();
         debug_assert_eq!(
@@ -463,8 +476,9 @@ impl Worker {
         }
         evicted
     }
-    fn reserve_vram_state_slot(&self) -> Option<u32> {
+    fn reserve_vram_state_slot(&self) -> Option<(u32, bool)> {
         let mut attempts = 0usize;
+        let mut tried_over_budget_evict = false;
         loop {
             attempts += 1;
             if attempts > self.state_ram_slots.saturating_add(4) {
@@ -490,7 +504,7 @@ impl Worker {
                 {
                     c.saving_state_slots += 1;
                     c.refresh_state_stats();
-                    return (Some(slot), false, false);
+                    return (Some((slot, false)), false, false);
                 }
                 if !c.dead_state_slots.is_empty() {
                     return (None, true, false);
@@ -509,6 +523,35 @@ impl Worker {
                 match self.reclaim_dead_vram_states_inner() {
                     Ok((_, reclaimed)) if reclaimed > 0 => continue,
                     _ => {
+                        let recycled = self.with_cache(|c, _| c.try_recycle_dead_slot(state_budget));
+                        if let Some(slot) = recycled {
+                            return Some((slot, true));
+                        }
+                        // Over budget with unreclaimable dead slots: try one bounded eviction
+                        // of a live entry that might reclaim cleanly before giving up.
+                        if !tried_over_budget_evict {
+                            tried_over_budget_evict = true;
+                            let evicted = self.with_cache(|c, kv| {
+                                let deficit = c
+                                    .state_ram_occupied_bytes()
+                                    .saturating_add(c.state_ram_slot_bytes)
+                                    .saturating_sub(state_budget);
+                                c.evict_for_state_ram(kv, deficit, 0)
+                            });
+                            if evicted {
+                                self.checkpoint_evictions.fetch_add(1, Ordering::Relaxed);
+                                if let Ok((_, reclaimed)) = self.reclaim_dead_vram_states_inner()
+                                    && reclaimed > 0
+                                {
+                                    continue;
+                                }
+                                let recycled =
+                                    self.with_cache(|c, _| c.try_recycle_dead_slot(state_budget));
+                                if let Some(slot) = recycled {
+                                    return Some((slot, true));
+                                }
+                            }
+                        }
                         self.checkpoint_skipped_budget
                             .fetch_add(1, Ordering::Relaxed);
                         return None;
@@ -520,6 +563,10 @@ impl Worker {
                 match self.reclaim_dead_vram_states_inner() {
                     Ok((_, reclaimed)) if reclaimed > 0 => continue,
                     _ => {
+                        let recycled = self.with_cache(|c, _| c.try_recycle_dead_slot(state_budget));
+                        if let Some(slot) = recycled {
+                            return Some((slot, true));
+                        }
                         self.checkpoint_skipped_budget
                             .fetch_add(1, Ordering::Relaxed);
                         return None;
@@ -713,18 +760,23 @@ impl Worker {
             }
             (owner, media, entry_media)
         };
-        let state_slot = if self.state_ram_enabled() {
-            let Some(slot) = self.reserve_vram_state_slot() else {
+        let reserved_state = if self.state_ram_enabled() {
+            let Some(res) = self.reserve_vram_state_slot() else {
                 return Ok(None);
             };
-            Some(slot)
+            Some(res)
         } else {
             None
         };
+        let state_slot = reserved_state.map(|(slot, _)| slot);
         let release_untouched = |c: &mut VramPrefixCache| {
-            if let Some(slot) = state_slot {
+            if let Some((slot, dirty)) = reserved_state {
                 c.saving_state_slots -= 1;
-                c.free_state_slots.push(slot);
+                if dirty {
+                    c.dead_state_slots.push(slot);
+                } else {
+                    c.free_state_slots.push(slot);
+                }
                 c.refresh_state_stats();
             }
         };
@@ -1062,4 +1114,39 @@ fn state_ram_eviction_prefers_linear_ancestors_and_respects_anti_wipe() -> Resul
     assert_eq!(cache.dead_state_slots.len(), 1);
     assert_eq!(cache.stats.evictions, 1);
     Ok(())
+}
+
+#[test]
+fn dead_state_slot_recycling_prevents_starvation_while_preserving_budget() {
+    let slot_bytes = 64 << 20;
+    let mut cache = VramPrefixCache::with_state_config(1, 0, 4, slot_bytes);
+    // Simulate 3 slots occupying RAM (2 live + 1 dead whose OS punch_hole failed).
+    let s0 = cache.free_state_slots.pop().unwrap();
+    let s1 = cache.free_state_slots.pop().unwrap();
+    let s2 = cache.free_state_slots.pop().unwrap();
+    let _ = (s0, s1);
+    cache.occupied_state_slots = 2;
+    cache.dead_state_slots.push(s2);
+    cache.refresh_state_stats();
+    assert_eq!(cache.state_ram_occupied_bytes(), 3 * slot_bytes);
+
+    // Budget equals current occupied bytes (3 slots): normal alloc can't grow,
+    // but recycling the dead slot succeeds without exceeding budget.
+    let recycled = cache.try_recycle_dead_slot(3 * slot_bytes);
+    assert_eq!(recycled, Some(s2));
+    assert!(cache.dead_state_slots.is_empty());
+    assert_eq!(cache.saving_state_slots, 1);
+    assert_eq!(cache.state_ram_occupied_bytes(), 3 * slot_bytes);
+
+    // Returning an untouched dirty slot must put it back into dead_state_slots, not free.
+    cache.saving_state_slots -= 1;
+    cache.dead_state_slots.push(s2);
+    cache.refresh_state_stats();
+    assert_eq!(cache.free_state_slots.len(), 1);
+    assert_eq!(cache.dead_state_slots, vec![s2]);
+
+    // If budget shrinks below occupied bytes (2 slots), recycling must be refused.
+    assert_eq!(cache.try_recycle_dead_slot(2 * slot_bytes), None);
+    assert_eq!(cache.dead_state_slots, vec![s2]);
+    assert_eq!(cache.saving_state_slots, 0);
 }

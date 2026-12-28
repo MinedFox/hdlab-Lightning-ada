@@ -316,22 +316,48 @@ impl Puncher {
         let (tx, job_rx) = std::sync::mpsc::sync_channel::<PunchJob>(cap);
         let (done_tx, rx) = std::sync::mpsc::sync_channel::<PunchDone>(cap);
         std::thread::spawn(move || {
+            let mut consecutive_failures: u64 = 0;
+            let mut suppressed_failures: u64 = 0;
             while let Ok(job) = job_rx.recv() {
                 let mut ok = true;
                 let mut pos = 0u64;
                 while pos < job.len {
                     let span = (job.len - pos).min(PUNCH_CHUNK_BYTES);
                     if let Err(err) = hdlab_sys::files::punch_hole(&file, job.offset + pos, span) {
-                        eprintln!(
-                            "hdlab-worker: async punch_hole failed (slot={}, off={}, len={}): {err}",
-                            job.slot,
-                            job.offset + pos,
-                            span
-                        );
+                        consecutive_failures += 1;
+                        if consecutive_failures <= 3 || consecutive_failures.is_multiple_of(64) {
+                            if suppressed_failures > 0 {
+                                eprintln!(
+                                    "hdlab-worker: async punch_hole failed (slot={}, off={}, len={}, suppressed={suppressed_failures}): {err}",
+                                    job.slot,
+                                    job.offset + pos,
+                                    span
+                                );
+                                suppressed_failures = 0;
+                            } else {
+                                eprintln!(
+                                    "hdlab-worker: async punch_hole failed (slot={}, off={}, len={}): {err}",
+                                    job.slot,
+                                    job.offset + pos,
+                                    span
+                                );
+                            }
+                        } else {
+                            suppressed_failures += 1;
+                        }
                         ok = false;
                         break;
                     }
                     pos += span;
+                }
+                if ok {
+                    if suppressed_failures > 0 {
+                        eprintln!(
+                            "hdlab-worker: async punch_hole recovered after {suppressed_failures} suppressed failures"
+                        );
+                    }
+                    consecutive_failures = 0;
+                    suppressed_failures = 0;
                 }
                 let freed = if ok { job.prev_bytes } else { 0 };
                 let _ = done_tx.send(PunchDone {
@@ -557,6 +583,7 @@ pub struct Worker {
     generation: u64,
     tp: usize,
     capacity: u32,
+    pm_slots: u32,
     launch: Launch,
     lookahead: bool,
     vocab: u32,
@@ -672,7 +699,7 @@ impl Worker {
             ensure!(
                 msg.id == 0
                     && msg.opcode == READY
-                    && matches!(msg.data.len(), 48 | 56 | 64 | 68)
+                    && matches!(msg.data.len(), 48 | 56 | 64 | 68 | 72)
                     && msg.data[..8] == generation.to_le_bytes(),
                 "invalid ready handshake"
             );
@@ -685,10 +712,15 @@ impl Worker {
             } else {
                 (0, 0)
             };
-            let actual_capacity = if msg.data.len() == 68 {
+            let actual_capacity = if msg.data.len() >= 68 {
                 u32::from_le_bytes(msg.data[64..68].try_into()?)
             } else {
                 capacity
+            };
+            let actual_pm = if msg.data.len() >= 72 {
+                u32::from_le_bytes(msg.data[68..72].try_into()?)
+            } else {
+                launch.profile().map_or(1, |p| p.n_pm)
             };
             let layout = u64::from_le_bytes(msg.data[8..16].try_into()?);
             let pages = u64::from_le_bytes(msg.data[16..24].try_into()?);
@@ -724,6 +756,7 @@ impl Worker {
                 KvAdmission::for_layout(pages, effective_watermarks, header)?,
                 effective_watermarks,
                 actual_capacity,
+                actual_pm,
                 tail_pages,
                 vision_page_bytes,
                 vocab,
@@ -737,6 +770,7 @@ impl Worker {
             admission,
             watermarks,
             capacity,
+            pm_slots,
             tail_pages,
             vision_page_bytes,
             vocab,
@@ -791,6 +825,7 @@ impl Worker {
             generation,
             tp,
             capacity,
+            pm_slots,
             lookahead: !launch
                 .profile()
                 .is_some_and(|p| p.dspark() && (!launch.live() || !DraftGate::new(p).enabled())),
@@ -847,6 +882,9 @@ impl Worker {
     }
     pub fn capacity(&self) -> u32 {
         self.capacity
+    }
+    pub fn pm_slots(&self) -> u32 {
+        self.pm_slots
     }
     pub fn generation(&self) -> u64 {
         self.generation
@@ -3182,27 +3220,33 @@ pub fn child(args: &[String]) -> Result<()> {
         .file
         .as_ref()
         .map(|f| (files::borrow(f), mapping.bundle_budget));
-    let pm = launch.profile().map_or(1, |p| p.n_pm);
+    let default_pm = launch.profile().map_or(1, |p| p.n_pm);
     let opening = timetable::now();
     timetable::record("cb_worker_init", trace.start, opening, 0, 0, 0, "");
-    let (mut backend, caps, capacity, live_plan) = if launch.live() {
+    let (mut backend, caps, capacity, pm, live_plan) = if launch.live() {
         let manifest = timetable::Span::new("cb_manifest_open", 0, 0, 0, "kind=backend");
         let mut backend = Backend::with_manifest(generation, tp, manifest_fd, bundle_fd)?;
         drop(manifest);
         let init = profile::initialize(&mut backend.group, launch.profile().unwrap())?;
-        (backend, init.caps, init.n_active, Some((init.chunk_tokens, init.n_verify_cap)))
+        (
+            backend,
+            init.caps,
+            init.n_active,
+            init.n_pm,
+            Some((init.chunk_tokens, init.n_verify_cap)),
+        )
     } else {
         let _mock = timetable::Span::new("cb_arena_alloc", 0, 0, 0, "kind=mock");
         let (mock, caps) = ChaosMockBackend::with_slots(
             generation,
             tp,
             capacity,
-            pm,
+            default_pm,
             Some(manifest_fd),
             bundle_fd,
             execution.cp_kv_degree,
         )?;
-        (Backend { group: mock.group }, caps, capacity, None)
+        (Backend { group: mock.group }, caps, capacity, default_pm, None)
     };
     // Both initialization paths return a sealed group. Keep the group
     // outside the coordinator so the guard drops before backend shutdown,
@@ -3374,7 +3418,7 @@ pub fn child(args: &[String]) -> Result<()> {
         .map(Bundles::base_and_page_bytes)
         .transpose()?
         .unwrap_or_default();
-    let mut ready = [0u8; 68];
+    let mut ready = [0u8; 72];
     ready[48..56].copy_from_slice(&caps.feature_bits.to_le_bytes());
     let tail_pages = if launch.profile().is_some_and(profile::glimmer_vision) {
         caps.host_transit_bytes.div_ceil(ranks[0].page_bytes)
@@ -3406,6 +3450,7 @@ pub fn child(args: &[String]) -> Result<()> {
     ready[32..40].copy_from_slice(&ckpt_base.to_le_bytes());
     ready[40..48].copy_from_slice(&ckpt_page.to_le_bytes());
     ready[64..68].copy_from_slice(&capacity.to_le_bytes());
+    ready[68..72].copy_from_slice(&pm.to_le_bytes());
     ensure!(ep.reply(0, READY, &ready)?);
     if trace.start != 0 {
         let ready = timetable::now();
@@ -3492,6 +3537,7 @@ mod chunk_tests {
             generation: 1,
             tp: 1,
             capacity: 1,
+            pm_slots: 1,
             launch: Launch::MockWithMode(Default::default(), PrefixCacheMode::Ram),
             lookahead: false,
             vocab: 256,

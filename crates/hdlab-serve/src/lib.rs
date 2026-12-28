@@ -583,6 +583,7 @@ impl Gateway {
         let mut workers = Vec::new();
         let mut context = usize::MAX;
         let mut actual_slots = slots;
+        let mut actual_pm = profile.map_or(1, |p| p.n_pm);
         for i in 0..replicas {
             let mut worker = Worker::spawn_launch(
                 path,
@@ -618,6 +619,7 @@ impl Gateway {
             }
             context = context.min(worker.context() as usize);
             actual_slots = actual_slots.min(worker.capacity());
+            actual_pm = actual_pm.min(worker.pm_slots());
             workers.push(Arc::new(Replica::new(worker)));
         }
         let mut capabilities = model_capabilities(&model, &launch);
@@ -640,7 +642,7 @@ impl Gateway {
             model,
             context,
             public,
-            pm_enabled: profile.is_none_or(|p| p.n_pm > 0),
+            pm_enabled: actual_pm > 0,
             slots_per_worker: actual_slots,
             start_epoch: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -677,7 +679,7 @@ impl Gateway {
             pressure_active: AtomicBool::new(false),
             reclaim_policy: CheckpointReclaimPolicy::from_env(profile, launch.live()),
             preprocessing: tokio::sync::Semaphore::new(
-                replicas * (actual_slots + profile.map_or(1, |p| p.n_pm)) as usize,
+                replicas * (actual_slots + actual_pm) as usize,
             ),
             queue_timeout: Duration::from_secs(
                 std::env::var("HDLAB_QUEUE_TIMEOUT_SECS")

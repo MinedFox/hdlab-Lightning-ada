@@ -81,6 +81,7 @@ pub struct Prepared {
     pub thinking_enabled: bool,
     pub thinking_budget: Option<u32>,
     pub muse_glimmer: bool,
+    pub glimmer_prefilled_user: bool,
     pub gemma4: bool,
     pub deepseek_v41: bool,
     pub auto_tools: bool,
@@ -142,6 +143,7 @@ fn flush_tool_results(
     });
 }
 
+#[cfg(test)]
 fn messages(
     input: &[Value],
     bounds: Bounds,
@@ -150,22 +152,57 @@ fn messages(
     reasoning_effort: Option<&str>,
     auto_tools: &[Value],
 ) -> Result<(String, String, bool)> {
+    messages_with_options(
+        input,
+        bounds,
+        model,
+        chat_template_kwargs,
+        None,
+        reasoning_effort,
+        auto_tools,
+        true,
+    )
+    .map(|(prompt, last, thinking, _)| (prompt, last, thinking))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn messages_with_options(
+    input: &[Value],
+    bounds: Bounds,
+    model: &Model,
+    chat_template_kwargs: Option<&Value>,
+    thinking_override: Option<bool>,
+    reasoning_effort: Option<&str>,
+    auto_tools: &[Value],
+    allow_glimmer_direct_prefill: bool,
+) -> Result<(String, String, bool, bool)> {
     ensure!(!input.is_empty() && input.len() <= 4096);
     ensure!(model.supports_chat(), "unsupported chat template");
+    let explicit_kw_thinking = chat_template_kwargs
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(Value::as_bool);
     let thinking_enabled = model.thinking_template
-        && chat_template_kwargs
-            .and_then(|v| v.get("enable_thinking"))
-            .and_then(Value::as_bool)
+        && thinking_override
+            .or(explicit_kw_thinking)
             .unwrap_or(!model.gemma4);
     if model.gemma4 {
         ensure!(
             auto_tools.is_empty(),
             "Gemma 4 does not support automatic tool calling"
         );
-        return render_gemma4(input, thinking_enabled);
+        let (prompt, last, thinking) = render_gemma4(input, thinking_enabled)?;
+        return Ok((prompt, last, thinking, false));
     }
     if model.muse_glimmer {
-        return render_muse_glimmer(input, thinking_enabled, reasoning_effort, auto_tools);
+        let prefill_user = !thinking_enabled && auto_tools.is_empty() && allow_glimmer_direct_prefill;
+        let (prompt, last, thinking) = render_muse_glimmer_with_prefill(
+            input,
+            thinking_enabled,
+            reasoning_effort,
+            auto_tools,
+            prefill_user,
+        )?;
+        return Ok((prompt, last, thinking, prefill_user));
     }
     let mut urls = Vec::new();
     let mut prompt = String::new();
@@ -350,7 +387,7 @@ fn messages(
             "<think>\n"
         });
     }
-    Ok((prompt, last, thinking_enabled))
+    Ok((prompt, last, thinking_enabled, false))
 }
 // The fixture proposes one minimal value. Every generated ID must still pass
 // llguidance, and the final object must parse and reach an accepting state.
@@ -600,50 +637,80 @@ pub fn prepare_with_loras(
     } else {
         structure(&r, vocab, model.live)?
     };
-    let (mut prompt, last, thinking_enabled) = if deepseek {
+    let (mut prompt, last, thinking_enabled, glimmer_prefilled_user) = if deepseek {
         let p = crate::deepseek::render(
             &r,
             if auto_tools { &r.tools } else { &[] },
             schema.is_some() || tool.is_some(),
         )?;
-        (p.encode(model)?, p.last, p.thinking)
+        (p.encode(model)?, p.last, p.thinking, false)
     } else if chat {
         ensure!(r.prompt.is_none());
         let tool_defs: &[Value] = if auto_tools { &r.tools } else { &[] };
-        let disabled = json!({"enable_thinking":false});
         let default_effort_env = std::env::var("HDLAB_DEFAULT_REASONING_EFFORT")
             .ok()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        let req_effort = r
-            .reasoning_effort
+        let req_effort = match r.reasoning_effort.as_ref() {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let norm = s.trim().to_ascii_lowercase();
+                (!norm.is_empty()).then_some(norm)
+            }
+            Some(_) => bail!("expected reasoning effort string"),
+        };
+        let nested_enable_thinking = r
+            .chat_template_kwargs
             .as_ref()
-            .map(|v| v.as_str().context("expected reasoning effort string"))
-            .transpose()?;
-        let eff_effort = req_effort.or(default_effort_env.as_deref());
-        let default_off_thinking = req_effort.is_none()
-            && r.chat_template_kwargs
-                .as_ref()
-                .and_then(|v| v.get("enable_thinking"))
-                .is_none()
+            .and_then(|v| v.get("enable_thinking"))
+            .and_then(Value::as_bool);
+        let top_enable_thinking = r.enable_thinking.as_ref().and_then(Value::as_bool);
+        let explicit_enable_thinking = nested_enable_thinking.or(top_enable_thinking);
+        let known_level = |s: &str| matches!(s, "minimal" | "low" | "medium" | "high" | "xhigh");
+        let default_level = default_effort_env.as_deref().filter(|s| known_level(s));
+        // Normalize unknown effort strings to None so server defaults (including "off") apply.
+        let recognized_req_effort = req_effort
+            .as_deref()
+            .filter(|s| known_level(s) || matches!(*s, "off" | "none"));
+        let req_disables_thinking = matches!(recognized_req_effort, Some("off" | "none"));
+        let eff_effort: Option<&str> = match recognized_req_effort {
+            Some(e) if known_level(e) => Some(e),
+            Some("off" | "none") => {
+                if explicit_enable_thinking == Some(true) {
+                    default_level
+                } else {
+                    None
+                }
+            }
+            _ => default_level,
+        };
+        let default_off_thinking = recognized_req_effort.is_none()
+            && explicit_enable_thinking.is_none()
             && default_effort_env.as_deref() == Some("off");
-        let (text, last, thinking) = messages(
+        let thinking_override = if schema.is_some() || tool.is_some() {
+            Some(false)
+        } else if let Some(b) = explicit_enable_thinking {
+            Some(b)
+        } else if req_disables_thinking || default_off_thinking {
+            Some(false)
+        } else {
+            None
+        };
+        let (text, last, thinking, prefilled_user) = messages_with_options(
             r.messages.as_deref().context("messages required")?,
             bounds,
             model,
-            if schema.is_some() || tool.is_some() || default_off_thinking {
-                Some(&disabled)
-            } else {
-                r.chat_template_kwargs.as_ref()
-            },
-            eff_effort.filter(|&e| e != "off"),
+            r.chat_template_kwargs.as_ref(),
+            thinking_override,
+            eff_effort,
             tool_defs,
+            tool.is_none(),
         )?;
-        (vocab.encode(&text)?, last, thinking)
+        (vocab.encode(&text)?, last, thinking, prefilled_user)
     } else {
         ensure!(r.messages.is_none() && r.tools.is_empty() && r.tool_choice.is_none());
         let p = r.prompt.as_ref().context("prompt required")?;
-        (vocab.encode(p)?, p.clone(), false)
+        (vocab.encode(p)?, p.clone(), false, false)
     };
     let mut images = Vec::new();
     let qwen = model.live && model.qwen38;
@@ -822,7 +889,8 @@ pub fn prepare_with_loras(
         chat,
         thinking_enabled,
         thinking_budget,
-        muse_glimmer: model.muse_glimmer,
+        muse_glimmer: model.muse_glimmer && chat,
+        glimmer_prefilled_user: model.muse_glimmer && chat && glimmer_prefilled_user,
         gemma4: model.gemma4 && chat,
         deepseek_v41: deepseek,
         auto_tools,
@@ -923,11 +991,30 @@ fn esc_glimmer(value: &str) -> String {
         .replace("<video>", "< video>")
 }
 
+fn esc_glimmer_header(value: &str) -> String {
+    esc_glimmer(value).replace(['\r', '\n'], " ")
+}
+
+fn esc_glimmer_attr(value: &str) -> String {
+    esc_glimmer_header(value)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn format_atem_call(name: &str, args: &Value) -> String {
-    let mut out = format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n");
+    let mut out = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+        esc_glimmer_attr(name)
+    );
     if let Some(map) = args.as_object() {
         for (k, v) in map {
-            out.push_str(&format!("<atem:parameter name=\"{k}\">"));
+            out.push_str(&format!(
+                "<atem:parameter name=\"{}\">",
+                esc_glimmer_attr(k)
+            ));
             if let Some(s) = v.as_str() {
                 out.push_str(&esc_glimmer(s));
             } else {
@@ -1062,28 +1149,56 @@ fn expand_images(
     Ok(expanded)
 }
 
+#[cfg(test)]
 fn render_muse_glimmer(
     input: &[Value],
     thinking_enabled: bool,
     reasoning_effort: Option<&str>,
     auto_tools: &[Value],
 ) -> Result<(String, String, bool)> {
+    let prefill_user = !thinking_enabled && auto_tools.is_empty();
+    render_muse_glimmer_with_prefill(
+        input,
+        thinking_enabled,
+        reasoning_effort,
+        auto_tools,
+        prefill_user,
+    )
+}
+
+fn render_muse_glimmer_with_prefill(
+    input: &[Value],
+    thinking_enabled: bool,
+    reasoning_effort: Option<&str>,
+    auto_tools: &[Value],
+    prefill_user: bool,
+) -> Result<(String, String, bool)> {
     let mut prompt = String::new();
     let mut last = String::new();
-    let strength = match reasoning_effort {
-        Some("low") => 8,
-        Some("medium") => 32,
-        Some("high") => 256,
-        _ => 512,
+    let strength = if !thinking_enabled {
+        // Keep the system prompt in-distribution with Glimmer's trained template
+        // (lowest native strength = 8) while direct-answer prefilling skips `to=self`
+        // on plain chat requests.
+        8
+    } else {
+        match reasoning_effort {
+            Some("low") | Some("minimal") => 8,
+            Some("medium") => 32,
+            Some("high") => 256,
+            _ => 512,
+        }
     };
     let mut sys_parts = Vec::new();
+    let mut custom_sys_text = String::new();
     let mut start_idx = 0usize;
     if let Some(first) = input.first()
-        && text(&first["role"])? == "system"
+        && matches!(text(&first["role"])?, "system" | "developer")
     {
         if let Value::String(s) = &first["content"] {
             if !s.trim().is_empty() {
-                sys_parts.push(esc_glimmer(s));
+                let escaped = esc_glimmer(s);
+                custom_sys_text.push_str(&escaped);
+                sys_parts.push(escaped);
             }
         } else if let Value::Array(parts) = &first["content"] {
             let mut buf = String::new();
@@ -1094,7 +1209,9 @@ fn render_muse_glimmer(
                 }
             }
             if !buf.trim().is_empty() {
-                sys_parts.push(esc_glimmer(&buf));
+                let escaped = esc_glimmer(&buf);
+                custom_sys_text.push_str(&escaped);
+                sys_parts.push(escaped);
             }
         }
         start_idx = 1;
@@ -1105,17 +1222,23 @@ fn render_muse_glimmer(
         );
         for tool in auto_tools {
             let f = tool.get("function").unwrap_or(tool);
-            td.push_str(&f.to_string());
+            td.push_str(&esc_glimmer(&f.to_string()));
             td.push('\n');
         }
         sys_parts.push(td);
     }
-    if thinking_enabled {
+    if !custom_sys_text
+        .to_ascii_lowercase()
+        .contains("reasoning strength:")
+    {
         sys_parts.push(format!("Reasoning strength: {strength}."));
     }
     prompt.push_str("<|start|>system<|message|>");
     prompt.push_str(&sys_parts.join("\n\n"));
     prompt.push_str("<|eot|>");
+
+    // Populate tool_call_id -> function name incrementally from preceding assistant messages only.
+    let mut call_names = std::collections::HashMap::<String, String>::new();
 
     for (i, m) in input[start_idx..].iter().enumerate() {
         let role = text(&m["role"])?;
@@ -1153,7 +1276,9 @@ fn render_muse_glimmer(
             Value::Null if role == "assistant" => {}
             _ => bail!("invalid message content"),
         }
-        let end_tok = if i + 1 < input.len() - start_idx
+        let end_tok = if matches!(role, "system" | "developer") {
+            "<|eot|>"
+        } else if i + 1 < input.len() - start_idx
             && text(&input[start_idx + i + 1]["role"])? == role
         {
             "<|eom|>"
@@ -1165,18 +1290,27 @@ fn render_muse_glimmer(
                 prompt.push_str(&format!("<|start|>{role}<|message|>{}{end_tok}", rendered));
             }
             "tool" => {
-                let tname = m
+                let raw_name = m
                     .get("name")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        m.get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .and_then(|cid| call_names.get(cid).map(String::as_str))
+                            .filter(|s| !s.is_empty())
+                    })
                     .or_else(|| m.get("tool_call_id").and_then(Value::as_str))
                     .unwrap_or("tool");
+                let hdr_name = esc_glimmer_header(raw_name);
+                let attr_name = esc_glimmer_attr(raw_name);
                 prompt.push_str(&format!(
-                    "<|start|>tool {tname}<|message|><tool_output name=\"{tname}\">\n{}\n</tool_output><|eot|>",
+                    "<|start|>tool {hdr_name}<|message|><tool_output name=\"{attr_name}\">\n{}\n</tool_output><|eot|>",
                     esc_glimmer(&last)
                 ));
             }
             "assistant" => {
-                if let Some(rc) = m
+                let has_reasoning = if let Some(rc) = m
                     .get("reasoning_content")
                     .or_else(|| m.get("reasoning"))
                     .and_then(Value::as_str)
@@ -1186,7 +1320,10 @@ fn render_muse_glimmer(
                         "<|start|>assistant to=self<|message|>{}<|eom|>",
                         esc_glimmer(rc)
                     ));
-                }
+                    true
+                } else {
+                    false
+                };
                 if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array)
                     && !tcs.is_empty()
                 {
@@ -1199,6 +1336,15 @@ fn render_muse_glimmer(
                     for (j, tc) in tcs.iter().enumerate() {
                         let f = &tc["function"];
                         let fname = f.get("name").and_then(Value::as_str).unwrap_or("");
+                        if let Some(cid) = tc.get("id").and_then(Value::as_str)
+                            && !cid.is_empty()
+                        {
+                            ensure!(
+                                call_names.insert(cid.to_owned(), fname.to_owned()).is_none(),
+                                "duplicate tool call"
+                            );
+                        }
+                        let hdr_fname = esc_glimmer_header(fname);
                         let args_val = match f.get("arguments") {
                             Some(Value::String(s)) => {
                                 serde_json::from_str::<Value>(s).unwrap_or(json!({}))
@@ -1212,11 +1358,11 @@ fn render_muse_glimmer(
                             "<|eom|>"
                         };
                         prompt.push_str(&format!(
-                            "<|start|>assistant to={fname}<|message|>{}{et}",
+                            "<|start|>assistant to={hdr_fname}<|message|>{}{et}",
                             format_atem_call(fname, &args_val)
                         ));
                     }
-                } else {
+                } else if !last.is_empty() || !has_reasoning {
                     prompt.push_str(&format!(
                         "<|start|>assistant to=user<|message|>{}<|eot|>",
                         esc_glimmer(&last)
@@ -1226,7 +1372,11 @@ fn render_muse_glimmer(
             _ => {}
         }
     }
-    prompt.push_str("<|start|>assistant");
+    if prefill_user {
+        prompt.push_str("<|start|>assistant to=user<|message|>");
+    } else {
+        prompt.push_str("<|start|>assistant");
+    }
     Ok((prompt, last, thinking_enabled))
 }
 
@@ -1261,8 +1411,109 @@ mod thinking_budget_tests {
             resolve_thinking_budget(true, 8192, Some(99999), 16384),
             Some(8191)
         );
-        assert_eq!(resolve_thinking_budget(true, 1, Some(10), 16384), None);
+    assert_eq!(
+        resolve_thinking_budget(true, 1, Some(10), 16384),
+        None
+    );
+}
+}
+
+#[test]
+fn glimmer_reasoning_effort_and_thinking_controls() -> Result<()> {
+    let bytes = Vocabulary::byte_level()?
+        .tokenizer
+        .to_string(false)
+        .unwrap();
+    let cfg = json!({"chat_template": "<|start|>system<|message|>Reasoning strength: {{ reasoning_effort }}.<|eot|><|start|>assistant"});
+    let model = Model::from_bytes("muse-glimmer-1.5".into(), bytes.as_bytes(), &cfg)?;
+    let run = |body: Value| -> Result<(Prepared, String)> {
+        let req: Request = serde_json::from_value(body)?;
+        let prep = prepare(req, true, &model, Bounds::default(), 2048)?;
+        let text = model.vocab.tokenizer.decode(&prep.prompt, false).unwrap();
+        Ok((prep, text))
+    };
+
+    // off / none / enable_thinking=false (both nested & top-level) disable thinking and prefill user channel.
+    for body in [
+        json!({"messages":[{"role":"user","content":"17+25"}],"reasoning_effort":"off"}),
+        json!({"messages":[{"role":"user","content":"17+25"}],"reasoning_effort":"none"}),
+        json!({"messages":[{"role":"user","content":"17+25"}],"chat_template_kwargs":{"enable_thinking":false}}),
+        json!({"messages":[{"role":"user","content":"17+25"}],"enable_thinking":false}),
+    ] {
+        let (prep, prompt) = run(body)?;
+        assert!(!prep.thinking_enabled);
+        assert!(prep.glimmer_prefilled_user);
+        assert!(prompt.contains("Reasoning strength: 8."), "{prompt}");
+        assert!(prompt.ends_with("<|start|>assistant to=user<|message|>"), "{prompt}");
     }
+
+    // minimal maps to low (8), NOT 512!
+    let (prep_min, prompt_min) = run(json!({
+        "messages":[{"role":"user","content":"hi"}],
+        "reasoning_effort":"minimal"
+    }))?;
+    assert!(prep_min.thinking_enabled && !prep_min.glimmer_prefilled_user);
+    assert!(prompt_min.contains("Reasoning strength: 8."), "{prompt_min}");
+    assert!(prompt_min.ends_with("<|start|>assistant"), "{prompt_min}");
+
+    // With auto_tools enabled, off/enable_thinking=false must NOT prefill to=user (would block tool calls),
+    // and must use lowest strength 8 instead of 512.
+    let (prep_tool, prompt_tool) = run(json!({
+        "messages":[{"role":"user","content":"hi"}],
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+        "reasoning_effort":"off"
+    }))?;
+    assert!(!prep_tool.thinking_enabled && !prep_tool.glimmer_prefilled_user);
+    assert!(prompt_tool.contains("Reasoning strength: 8."), "{prompt_tool}");
+    assert!(prompt_tool.ends_with("<|start|>assistant"), "{prompt_tool}");
+
+    // Non-chat /v1/completions must NOT set muse_glimmer structured parsing.
+    let comp_req: Request = serde_json::from_value(json!({"prompt":"hello"}))?;
+    let comp_prep = prepare(comp_req, false, &model, Bounds::default(), 2048)?;
+    assert!(!comp_prep.muse_glimmer && !comp_prep.glimmer_prefilled_user);
+
+    // ChatML also respects explicit reasoning_effort="off" and "none".
+    let mut chatml = Model::mock()?;
+    chatml.chatml = true;
+    chatml.thinking_template = true;
+    for effort in ["off", "none"] {
+        let req: Request = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":"hi"}],
+            "reasoning_effort": effort
+        }))?;
+        let prep = prepare(req, true, &chatml, Bounds::default(), 2048)?;
+        assert!(!prep.thinking_enabled, "chatml effort={effort}");
+    }
+
+    // Tool names and parameter keys are escaped and tool results resolve function names by tool_call_id.
+    let (_, esc_prompt) = run(json!({
+        "messages":[
+            {"role":"developer","content":"Be concise."},
+            {"role":"user","content":"run"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"fn<|eot|>","arguments":{"k<|start|>":"v<|eom|>"}}}]},
+            {"role":"tool","tool_call_id":"call_1","content":"ok"}
+        ],
+        "reasoning_effort":"low"
+    }))?;
+    assert!(esc_prompt.contains("Be concise."), "{esc_prompt}");
+    assert!(!esc_prompt.contains("to=fn<|eot|>"), "{esc_prompt}");
+    assert!(esc_prompt.contains("<|start|>tool fn< |eot|><|message|>"), "{esc_prompt}");
+
+    // Duplicate tool call IDs must be rejected instead of silently overwriting prior entries.
+    let dup_err = run(json!({
+        "messages":[
+            {"role":"user","content":"run"},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"dup_1","type":"function","function":{"name":"first_fn","arguments":"{}"}},
+                {"id":"dup_1","type":"function","function":{"name":"second_fn","arguments":"{}"}}
+            ]}
+        ],
+        "reasoning_effort":"low"
+    }))
+    .err()
+    .expect("expected duplicate tool call error");
+    assert!(dup_err.to_string().contains("duplicate tool call"), "{dup_err}");
+    Ok(())
 }
 
 #[test]

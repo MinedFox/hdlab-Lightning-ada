@@ -246,6 +246,21 @@ impl Search<'_> {
         let max_chunk = a.chunk_tokens;
         let verify = a.n_verify_cap;
         let initial_slots = u64::from(a.n_active) + u64::from(a.n_pm) + u64::from(a.n_transit);
+        #[derive(Clone, Copy)]
+        struct Shortfall {
+            n_active: u32,
+            n_pm: u32,
+            n_transit: u32,
+            required_pages: u64,
+            tail_pages: u64,
+            available_pages: u64,
+            usable_bytes: u64,
+            fixed_bytes: u64,
+            guard_bytes: u64,
+        }
+        let mut best_shortfall: Option<Shortfall> = None;
+        let mut cap_err: Option<anyhow::Error> = None;
+        let mut last_err: Option<anyhow::Error> = None;
         for n in (self.min_active..=a.n_active).rev() {
             a.n_active = n;
             a.n_verify_cap = n.min(verify);
@@ -300,38 +315,86 @@ impl Search<'_> {
                         ranks,
                     })
                 };
-                if let Ok(zero) = attempt(0) {
-                    let mut high = zero.ranks.iter().map(|r| r.page_limit).min().unwrap();
-                    let page_bytes = zero.driver_caps.bundle_page_bytes[0];
-                    let tail_pages = if page_bytes > 0 {
-                        zero.driver_caps.host_transit_bytes.div_ceil(page_bytes)
-                    } else {
-                        0
-                    };
-                    let mut low = min.max(tail_pages);
-                    if let Some(cap) = max_pages {
-                        ensure!(
-                            cap >= low,
-                            "max_kv_tokens ({} tokens / {} pages) is below minimum required by resident slots and driver transit tail ({} tokens / {} pages)",
-                            cap.saturating_mul(64),
-                            cap,
-                            low.saturating_mul(64),
-                            low,
-                        );
-                        high = high.min(cap);
-                    }
-                    let mut best = None;
-                    while low <= high {
-                        let mid = low + (high - low) / 2;
-                        if attempt(mid).is_ok() {
-                            best = Some(mid);
-                            low = mid + 1
+                match attempt(0) {
+                    Ok(zero) => {
+                        let limiting = zero
+                            .ranks
+                            .iter()
+                            .min_by_key(|r| r.page_limit)
+                            .unwrap();
+                        let mut high = limiting.page_limit;
+                        let page_bytes = zero.driver_caps.bundle_page_bytes[0];
+                        let tail_pages = if page_bytes > 0 {
+                            zero.driver_caps.host_transit_bytes.div_ceil(page_bytes)
                         } else {
-                            high = mid - 1
+                            0
+                        };
+                        let low_req = min.max(tail_pages);
+                        let mut low = low_req;
+                        if let Some(cap) = max_pages {
+                            if cap < low {
+                                cap_err = Some(anyhow::anyhow!(
+                                    "max_kv_tokens ({} tokens / {} pages) is below minimum required by resident slots and driver transit tail ({} tokens / {} pages)",
+                                    cap.saturating_mul(64),
+                                    cap,
+                                    low.saturating_mul(64),
+                                    low,
+                                ));
+                                break;
+                            }
+                            high = high.min(cap);
+                        }
+                        if low > high {
+                            let sf = Shortfall {
+                                n_active: n,
+                                n_pm: a.n_pm,
+                                n_transit: a.n_transit,
+                                required_pages: low_req,
+                                tail_pages,
+                                available_pages: high,
+                                usable_bytes: limiting.usable,
+                                fixed_bytes: limiting
+                                    .w
+                                    .saturating_add(limiting.f)
+                                    .saturating_add(limiting.c)
+                                    .saturating_add(limiting.s)
+                                    .saturating_add(limiting.t)
+                                    .saturating_add(kv.separate_draft),
+                                guard_bytes: limiting.g,
+                            };
+                            let better = best_shortfall.is_none_or(|prev| {
+                                sf.required_pages.saturating_sub(sf.available_pages)
+                                    <= prev.required_pages.saturating_sub(prev.available_pages)
+                            });
+                            if better {
+                                best_shortfall = Some(sf);
+                            }
+                        } else {
+                            let mut best = None;
+                            let mut first_fail: Option<anyhow::Error> = None;
+                            while low <= high {
+                                let mid = low + (high - low) / 2;
+                                match attempt(mid) {
+                                    Ok(_) => {
+                                        best = Some(mid);
+                                        low = mid + 1;
+                                    }
+                                    Err(err) => {
+                                        first_fail = Some(err);
+                                        high = mid - 1;
+                                    }
+                                }
+                            }
+                            if let Some(p) = best {
+                                return attempt(p);
+                            }
+                            if let Some(err) = first_fail {
+                                last_err = Some(err);
+                            }
                         }
                     }
-                    if let Some(p) = best {
-                        return attempt(p);
+                    Err(err) => {
+                        last_err = Some(err);
                     }
                 }
                 if a.chunk_tokens == self.min_chunk {
@@ -339,6 +402,42 @@ impl Search<'_> {
                 }
                 a.chunk_tokens = ((a.chunk_tokens / 2) / 64 * 64).max(self.min_chunk);
             }
+        }
+        if let Some(sf) = best_shortfall {
+            let resident = u64::from(sf.n_active) + u64::from(sf.n_pm) + u64::from(sf.n_transit);
+            let est_min_ctx = if resident > 0 {
+                (sf.available_pages.saturating_sub(self.extra_pages) / resident).saturating_mul(64)
+            } else {
+                0
+            };
+            let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
+            let err_suffix = last_err
+                .as_ref()
+                .map(|e| format!(", last_err={e}"))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "minimum context and concurrency do not fit (min_context={}, slots={}+{}+{}={}, required={} pages/{} tok [tail={}], available={} pages/{} tok, est_max_min_context={}, usable={:.1} MiB, fixed={:.1} MiB, guard={:.1} MiB{err_suffix})",
+                self.min_context,
+                sf.n_active,
+                sf.n_pm,
+                sf.n_transit,
+                resident,
+                sf.required_pages,
+                sf.required_pages.saturating_mul(64),
+                sf.tail_pages,
+                sf.available_pages,
+                sf.available_pages.saturating_mul(64),
+                est_min_ctx,
+                mib(sf.usable_bytes),
+                mib(sf.fixed_bytes),
+                mib(sf.guard_bytes),
+            );
+        }
+        if let Some(err) = cap_err {
+            return Err(err);
+        }
+        if let Some(err) = last_err {
+            anyhow::bail!("minimum context and concurrency do not fit (last candidate error: {err})");
         }
         anyhow::bail!("minimum context and concurrency do not fit")
     }
@@ -1357,5 +1456,96 @@ fn choose_with_cap_below_tail_pages_rejects_and_exact_tail_succeeds() -> Result<
     // Explicit cap 197 succeeds with exact 197 pages
     let plan = search.choose_with_execution_capped(cfg, Execution::default(), Some(197), query)?;
     assert_eq!(plan.config.pages, tail_pages);
+    Ok(())
+}
+
+#[test]
+fn planner_shortfall_and_query_errors_report_diagnostics() -> Result<()> {
+    let devices = [DeviceC {
+        rank: 0,
+        total_bytes: 8 * GIB,
+        available_bytes: 7 * GIB,
+        ..Default::default()
+    }];
+    let kv = Kv {
+        target: 13 * 2 * 2 * 132,
+        draft: 0,
+        separate_draft: 0,
+    };
+    let page_bytes = kv.kv_tok()? * 64;
+    let search = Search {
+        devices: &devices,
+        ceiling: 7 * GIB,
+        kv,
+        min_active: 1,
+        min_chunk: 256,
+        min_context: 32_768,
+        extra_pages: 0,
+    };
+    let cfg = ArenaConfigC {
+        n_active: 1,
+        n_pm: 0,
+        n_transit: 1,
+        chunk_tokens: 256,
+        ..Default::default()
+    };
+    let err = search
+        .choose_with_execution_capped(cfg, Execution::default(), None, |a| {
+            let s_slot = 45 * 1024 * 1024;
+            let s_bytes = 2 * s_slot;
+            let p_bytes = a.pages * page_bytes;
+            let w_bytes = 6048 * 1024 * 1024;
+            let f_bytes = 156 * 1024 * 1024;
+            let peak = w_bytes + f_bytes + s_bytes + p_bytes;
+            let rank = RankCapsC {
+                rank: 0,
+                W: w_bytes,
+                F: f_bytes,
+                S_slot: s_slot,
+                S: s_bytes,
+                P: p_bytes,
+                G: 512 * 1024 * 1024,
+                arena_align: 4096,
+                state_align: 256,
+                io_align: 4096,
+                page_tokens: 64,
+                page_count: a.pages,
+                page_bytes,
+                page_align: 256,
+                kv_bytes_per_token: kv.target,
+                usable_bytes: 6993 * 1024 * 1024,
+                init_peak_bytes: peak,
+                serve_peak_bytes: peak,
+                ..Default::default()
+            };
+            let mut caps = ModelCapsC {
+                layout_id: 7,
+                context_tokens: 131_072,
+                rank_count: 1,
+                ..Default::default()
+            };
+            caps.bundle_page_bytes[0] = page_bytes;
+            caps.bundle_align[0] = 4096;
+            Ok((caps, vec![rank]))
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("minimum context and concurrency do not fit"), "{err}");
+    assert!(err.contains("required=1024 pages"), "{err}");
+    assert!(err.contains("slots=1+0+1=2"), "{err}");
+    assert!(err.contains("guard=512.0 MiB"), "{err}");
+    assert!(err.contains("est_max_min_context="), "{err}");
+
+    let backend_err = search
+        .choose_with_execution_capped(cfg, Execution::default(), None, |_| {
+            anyhow::bail!("simulated driver mismatch")
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        backend_err.starts_with("minimum context and concurrency do not fit")
+            && backend_err.contains("simulated driver mismatch"),
+        "{backend_err}"
+    );
     Ok(())
 }

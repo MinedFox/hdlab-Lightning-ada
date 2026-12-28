@@ -117,6 +117,7 @@ pub fn profile_kv(profile: &Profile) -> Result<Kv> {
 pub(crate) struct Initialized {
     pub caps: ModelCapsC,
     pub n_active: u32,
+    pub n_pm: u32,
     pub chunk_tokens: u32,
     pub n_verify_cap: u32,
 }
@@ -192,12 +193,16 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<Initial
     let effective_budget = explicit_ceiling.unwrap_or(max_device_total);
     // On <= 9 GiB GPUs/caps (e.g. 8 GB cards), start from a compact Glimmer envelope
     // for any parameter the user did not explicitly pin so KV cache is not starved by
-    // 12 GB+ defaults (n_active=8, chunk=1024, guard=512 MiB).
+    // 12 GB+ defaults (n_active=8, n_pm=1, chunk=1024, guard=512 MiB).
     if p.glimmer() && effective_budget <= 9 * GIB {
         if !explicit_slots && config.n_active > 2 {
             config.n_active = 2;
             config.n_verify_cap = config.n_verify_cap.min(2);
         }
+        if !explicit_slots && config.n_pm > 0 {
+            config.n_pm = 0;
+        }
+        config.bucket_rows = (config.n_active + config.n_pm).max(mode.block_rows);
         if !explicit_chunk && config.chunk_tokens > 256 {
             config.chunk_tokens = 256;
         }
@@ -288,13 +293,16 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<Initial
     let r = &plan.ranks[0];
     let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
     if plan.config.n_active < p.n_active
+        || plan.config.n_pm < p.n_pm
         || plan.config.chunk_tokens < p.chunk_tokens
         || plan.config.guard_bytes < p.guard_bytes
     {
         eprintln!(
-            "hdlab-worker: auto-fit adjusted n_active {}->{} chunk_tokens {}->{} guard_mib {}->{} for usable_mib={:.1}",
+            "hdlab-worker: auto-fit adjusted n_active {}->{} n_pm {}->{} chunk_tokens {}->{} guard_mib {}->{} for usable_mib={:.1}",
             p.n_active,
             plan.config.n_active,
+            p.n_pm,
+            plan.config.n_pm,
             p.chunk_tokens,
             plan.config.chunk_tokens,
             p.guard_bytes >> 20,
@@ -317,6 +325,7 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<Initial
     Ok(Initialized {
         caps: plan.driver_caps,
         n_active: plan.config.n_active,
+        n_pm: plan.config.n_pm,
         chunk_tokens: plan.config.chunk_tokens,
         n_verify_cap: plan.config.n_verify_cap,
     })
