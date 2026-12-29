@@ -99,12 +99,33 @@ constexpr uint32_t attention_splits(unsigned sms, uint32_t heads, uint32_t rows,
 bool available_memory(int device, size_t& available, size_t& total) {
     if (cudaMemGetInfo(&available, &total) != cudaSuccess) return false;
 #ifdef _WIN32
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
-    uint64_t budget{}, used{};
-    if (!prop.tccDriver && platform::query_dxgi_local_vram(
-            reinterpret_cast<const uint8_t*>(prop.luid), budget, used))
-        available = std::min<uint64_t>(available, budget > used ? budget - used : 0);
+    if (const char* cap_env = std::getenv("HDLAB_WINDOWS_VRAM_CAP_MIB"); cap_env && *cap_env) {
+        const unsigned long long cap_mib = std::strtoull(cap_env, nullptr, 10);
+        if (cap_mib > 0) {
+            const uint64_t cap_bytes = std::min<uint64_t>(cap_mib << 20, total);
+            cudaDeviceProp prop{};
+            uint64_t budget{}, used{};
+            if (cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+                platform::query_dxgi_local_vram(
+                    reinterpret_cast<const uint8_t*>(prop.luid), budget, used)) {
+                available = cap_bytes > used ? size_t(cap_bytes - used) : 0;
+            } else {
+                available = std::max<size_t>(available, size_t(cap_bytes));
+            }
+            return true;
+        }
+    }
+    const char* ignore_dxgi = std::getenv("HDLAB_IGNORE_DXGI_BUDGET");
+    if (ignore_dxgi && std::strcmp(ignore_dxgi, "1") == 0) {
+        (void)device;
+    } else {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
+        uint64_t budget{}, used{};
+        if (!prop.tccDriver && platform::query_dxgi_local_vram(
+                reinterpret_cast<const uint8_t*>(prop.luid), budget, used))
+            available = std::min<uint64_t>(available, budget > used ? budget - used : 0);
+    }
 #else
     (void)device;
 #endif
@@ -2529,8 +2550,10 @@ struct Driver::Impl {
         }
         if (opts.exec_mode == ExecMode::Fast && !profile_enabled && !prof_enabled && env_use_graph()) {
 #ifdef _WIN32
-            constexpr uint64_t kGraphMinHeadroom = 128ull << 20;
-            const bool skip_low_guard = ac.guard_bytes > 0 && ac.guard_bytes < kGraphMinHeadroom;
+            const char* ignore_dxgi_env = std::getenv("HDLAB_IGNORE_DXGI_BUDGET");
+            const bool ignore_dxgi_guard = ignore_dxgi_env && std::strcmp(ignore_dxgi_env, "1") == 0;
+            const uint64_t kGraphMinHeadroom = ignore_dxgi_guard ? (16ull << 20) : (128ull << 20);
+            const bool skip_low_guard = !ignore_dxgi_guard && ac.guard_bytes > 0 && ac.guard_bytes < kGraphMinHeadroom;
             if (skip_low_guard) {
                 std::fprintf(stderr,
                              "glimmer15: guard_bytes (%llu MiB) < 128 MiB on Windows; skipping CUDA graphs to avoid WDDM paging\n",
