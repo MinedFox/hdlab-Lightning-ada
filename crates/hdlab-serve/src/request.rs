@@ -420,7 +420,7 @@ fn structure(
     vocab: &Vocabulary,
     live: bool,
 ) -> Result<(Option<String>, Option<Value>, bool)> {
-    ensure!(r.tools.len() <= 64);
+    ensure!(r.tools.len() <= max_tools_per_request());
     let mut tools = Vec::new();
     for tool in &r.tools {
         let f = &tool["function"];
@@ -508,6 +508,14 @@ fn max_stop_sequences() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map(|n| n.clamp(1, 64))
         .unwrap_or(4)
+}
+
+fn max_tools_per_request() -> usize {
+    std::env::var("HDLAB_MAX_TOOLS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 2048))
+        .unwrap_or(256)
 }
 
 fn env_f32(name: &str) -> Option<f32> {
@@ -624,7 +632,7 @@ pub fn prepare_with_loras(
             .is_none_or(|c| c == "auto" || c == "none")
     {
         ensure!(
-            r.tools.len() <= 64
+            r.tools.len() <= max_tools_per_request()
                 && r.response_format
                     .as_ref()
                     .is_none_or(|v| v["type"] == "text")
@@ -1727,4 +1735,30 @@ fn qwen38_image_expansion() -> Result<()> {
         assert_eq!(&live.prompt[i - 1..i - 1 + wrapped.len()], wrapped);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn accepts_more_than_64_tools_up_to_limit() {
+    let model = Model::mock().unwrap();
+    let make_req = |count: usize| -> Request {
+        let tools: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{i}"),
+                        "parameters": {"type": "object"}
+                    }
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools
+        }))
+        .unwrap()
+    };
+    assert!(structure(&make_req(75), &model.vocab, true).is_ok());
+    assert!(structure(&make_req(257), &model.vocab, true).is_err());
 }

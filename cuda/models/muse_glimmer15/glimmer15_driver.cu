@@ -99,12 +99,33 @@ constexpr uint32_t attention_splits(unsigned sms, uint32_t heads, uint32_t rows,
 bool available_memory(int device, size_t& available, size_t& total) {
     if (cudaMemGetInfo(&available, &total) != cudaSuccess) return false;
 #ifdef _WIN32
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
-    uint64_t budget{}, used{};
-    if (!prop.tccDriver && platform::query_dxgi_local_vram(
-            reinterpret_cast<const uint8_t*>(prop.luid), budget, used))
-        available = std::min<uint64_t>(available, budget > used ? budget - used : 0);
+    if (const char* cap_env = std::getenv("HDLAB_WINDOWS_VRAM_CAP_MIB"); cap_env && *cap_env) {
+        const unsigned long long cap_mib = std::strtoull(cap_env, nullptr, 10);
+        if (cap_mib > 0) {
+            const uint64_t cap_bytes = std::min<uint64_t>(cap_mib << 20, total);
+            cudaDeviceProp prop{};
+            uint64_t budget{}, used{};
+            if (cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+                platform::query_dxgi_local_vram(
+                    reinterpret_cast<const uint8_t*>(prop.luid), budget, used)) {
+                available = cap_bytes > used ? size_t(cap_bytes - used) : 0;
+            } else {
+                available = std::max<size_t>(available, size_t(cap_bytes));
+            }
+            return true;
+        }
+    }
+    const char* ignore_dxgi = std::getenv("HDLAB_IGNORE_DXGI_BUDGET");
+    if (ignore_dxgi && std::strcmp(ignore_dxgi, "1") == 0) {
+        (void)device;
+    } else {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
+        uint64_t budget{}, used{};
+        if (!prop.tccDriver && platform::query_dxgi_local_vram(
+                reinterpret_cast<const uint8_t*>(prop.luid), budget, used))
+            available = std::min<uint64_t>(available, budget > used ? budget - used : 0);
+    }
 #else
     (void)device;
 #endif
@@ -2529,8 +2550,10 @@ struct Driver::Impl {
         }
         if (opts.exec_mode == ExecMode::Fast && !profile_enabled && !prof_enabled && env_use_graph()) {
 #ifdef _WIN32
-            constexpr uint64_t kGraphMinHeadroom = 128ull << 20;
-            const bool skip_low_guard = ac.guard_bytes > 0 && ac.guard_bytes < kGraphMinHeadroom;
+            const char* ignore_dxgi_env = std::getenv("HDLAB_IGNORE_DXGI_BUDGET");
+            const bool ignore_dxgi_guard = ignore_dxgi_env && std::strcmp(ignore_dxgi_env, "1") == 0;
+            const uint64_t kGraphMinHeadroom = ignore_dxgi_guard ? (16ull << 20) : (128ull << 20);
+            const bool skip_low_guard = !ignore_dxgi_guard && ac.guard_bytes > 0 && ac.guard_bytes < kGraphMinHeadroom;
             if (skip_low_guard) {
                 std::fprintf(stderr,
                              "glimmer15: guard_bytes (%llu MiB) < 128 MiB on Windows; skipping CUDA graphs to avoid WDDM paging\n",
@@ -3456,24 +3479,47 @@ struct Driver::Impl {
             return true;
         };
         const auto cap = std::min({decode_rows, max_logit_rows, max_slots});
-        for (uint32_t rows = 1; rows <= cap; ++rows) {
-            if (!capture(rows, decode_graphs[rows], nullptr)) return false;
-            if (!decode_graphs[rows]) return true; // OOM fallback cleared all graphs
+        if (cap >= 1u) {
+            if (!capture(1u, decode_graphs[1], nullptr)) return false;
+            if (!decode_graphs[1]) return true; // OOM or low-headroom fallback
         }
 
         if (draft.loaded && d_verify_rows) {
             const uint32_t max_verify_rows = uint32_t(std::min<uint64_t>({
                 max_chunk_rows, max_logit_rows, uint64_t(verify_slot_limit) * (draft_limit + 1u)}));
-            if (max_verify_rows == 0) return true;
-            verify_graphs.resize(max_verify_rows + 1);
-            // Include 47 before 48 so W4A8 rows 41-47 do not cross the imma_swiglu threshold.
-            constexpr uint32_t buckets[] = {2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 47, 48, 64, 80, 96, 128, 144, 160, 192, 224};
-            for (auto b : buckets) {
-                if (b >= max_verify_rows) break;
-                if (!capture(b, verify_graphs[b], d_verify_rows)) return false;
-                if (verify_graphs.empty() || !verify_graphs[b]) return true; // Decode/smaller verify graphs remain usable.
+            if (max_verify_rows > 0) {
+                verify_graphs.resize(max_verify_rows + 1);
+                // Priority capture for tight 12 GB headroom: capture max_verify_rows (e.g. 16 for k=15)
+                // and tile-aligned adaptive DFlash-2 depths (8 for k=7, 4 for k=3, 2 for k=1) first,
+                // then remaining descending buckets while headroom permits.
+                if (!capture(max_verify_rows, verify_graphs[max_verify_rows], d_verify_rows)) return false;
+                if (!verify_graphs.empty() && verify_graphs[max_verify_rows]) {
+                    constexpr uint32_t priority_buckets[] = {8, 4, 2};
+                    bool stop_verify = false;
+                    for (auto b : priority_buckets) {
+                        if (b >= max_verify_rows) continue;
+                        if (!capture(b, verify_graphs[b], d_verify_rows)) return false;
+                        if (verify_graphs.empty() || !verify_graphs[b]) {
+                            stop_verify = true;
+                            break;
+                        }
+                    }
+                    if (!stop_verify) {
+                        // Include 47 before 48 so W4A8 rows 41-47 do not cross the imma_swiglu threshold.
+                        constexpr uint32_t buckets[] = {6, 10, 12, 16, 20, 24, 32, 40, 47, 48, 64, 80, 96, 128, 144, 160, 192, 224};
+                        for (int idx = int(sizeof(buckets) / sizeof(buckets[0])) - 1; idx >= 0; --idx) {
+                            const uint32_t b = buckets[idx];
+                            if (b >= max_verify_rows) continue;
+                            if (!capture(b, verify_graphs[b], d_verify_rows)) return false;
+                            if (verify_graphs.empty() || !verify_graphs[b]) break;
+                        }
+                    }
+                }
             }
-            return capture(max_verify_rows, verify_graphs[max_verify_rows], d_verify_rows);
+        }
+        for (uint32_t rows = 2; rows <= cap; ++rows) {
+            if (!capture(rows, decode_graphs[rows], nullptr)) return false;
+            if (!decode_graphs[rows]) return true;
         }
         return true;
     }

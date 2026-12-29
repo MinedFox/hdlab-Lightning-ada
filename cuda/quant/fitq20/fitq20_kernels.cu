@@ -2019,6 +2019,20 @@ __device__ __forceinline__ uint4 a16_ld_nc_v4(const void* p) {
     return v;
 }
 
+__device__ __forceinline__ uint4 a16_ld_w_priv_v4(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t pol = 0ull;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(pol));
+    return v;
+#else
+    return a16_ld_nc_v4(p);
+#endif
+}
+
 __device__ __forceinline__ void unpack_u8x4_to_bf16x2(uint32_t packed_u8, uint32_t& b01, uint32_t& b23) {
     const uint32_t su = packed_u8 ^ 0x80808080u;
     const __nv_bfloat162 p0 = __floats2bfloat162_rn(
@@ -2088,8 +2102,8 @@ void linear_a16_plain8_tc_kernel(const __grid_constant__ Fitq20Weight w, MatrixV
         #pragma unroll 1
         for (uint32_t kc = wk; kc < k_chunks; kc += WK) {
             const bool has_next = (kc + WK < k_chunks);
-            const uint4 w0 = w_row0 ? a16_ld_nc_v4(w_row0) : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 w1 = w_row1 ? a16_ld_nc_v4(w_row1) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w0 = w_row0 ? a16_ld_w_priv_v4(w_row0) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w1 = w_row1 ? a16_ld_w_priv_v4(w_row1) : make_uint4(0u, 0u, 0u, 0u);
             if (has_next && w_row0) {
                 w_row0 += size_t(WK) * 64u;
                 w_row1 += size_t(WK) * 64u;

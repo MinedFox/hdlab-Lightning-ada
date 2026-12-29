@@ -1,5 +1,14 @@
 use super::*;
 
+fn request_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("HDLAB_REQUEST_LOG")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
+    })
+}
+
 fn parse_glimmer_recipient(hdr: &str) -> Option<&str> {
     let idx = hdr.rfind("to=")?;
     let rest = &hdr[idx + 3..];
@@ -1489,6 +1498,41 @@ impl Generation {
             _ => 0,
         }]
         .fetch_add(1, Relaxed);
+        if request_log_enabled() {
+            let total_us = self.timing.req_start.elapsed().as_micros() as u64;
+            let ttft_us = self.timing.ttft_us.unwrap_or(total_us);
+            let decode_us = total_us.saturating_sub(ttft_us);
+            let prompt_total = self.r.prompt.len();
+            let uncached_prompt = prompt_total.saturating_sub(self.cached_tokens);
+            let prefill_tps = self.timing.prefill_rate(uncached_prompt, ttft_us);
+            let decode_tokens = self.generated.saturating_sub(1);
+            let decode_tps = if decode_us > 0 && decode_tokens > 0 {
+                (decode_tokens as f64) * 1_000_000.0 / (decode_us as f64)
+            } else if total_us > 0 && self.generated > 0 {
+                (self.generated as f64) * 1_000_000.0 / (total_us as f64)
+            } else {
+                0.0
+            };
+            let cache_pct = if prompt_total > 0 {
+                (self.cached_tokens as f64) * 100.0 / (prompt_total as f64)
+            } else {
+                0.0
+            };
+            let draft_pct = if self.draft_proposed > 0 {
+                (self.draft_accepted as f64) * 100.0 / (self.draft_proposed as f64)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[req] finish={reason} prompt={prompt_total} (cache={}/{prompt_total} {cache_pct:.1}%, prefill={uncached_prompt}@{prefill_tps:.1}t/s) ttft={:.1}ms gen={} (think={})@{decode_tps:.1}t/s draft={}/{} ({draft_pct:.1}%)",
+                self.cached_tokens,
+                (ttft_us as f64) / 1000.0,
+                self.generated,
+                self.reasoning_usage.total_tokens(),
+                self.draft_accepted,
+                self.draft_proposed,
+            );
+        }
         Ok(())
     }
     fn mock_proposal(&mut self) -> Result<(Draw, [u32; 8])> {
