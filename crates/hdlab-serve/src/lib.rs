@@ -331,8 +331,8 @@ struct Inner {
     capacity: usize,
     pressure_active: AtomicBool,
     reclaim_policy: CheckpointReclaimPolicy,
-    preprocessing: tokio::sync::Semaphore,
-    #[allow(dead_code)]
+    preprocessing: Arc<tokio::sync::Semaphore>,
+    queue_wait: bool,
     queue_timeout: Duration,
     cors_origin: Option<HeaderValue>,
     max_pin_ttl_secs: u64,
@@ -678,9 +678,13 @@ impl Gateway {
             capacity: actual_slots as usize * replicas,
             pressure_active: AtomicBool::new(false),
             reclaim_policy: CheckpointReclaimPolicy::from_env(profile, launch.live()),
-            preprocessing: tokio::sync::Semaphore::new(
+            preprocessing: Arc::new(tokio::sync::Semaphore::new(
                 replicas * (actual_slots + actual_pm) as usize,
-            ),
+            )),
+            queue_wait: std::env::var("HDLAB_QUEUE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .is_some_and(|s| s > 0),
             queue_timeout: Duration::from_secs(
                 std::env::var("HDLAB_QUEUE_TIMEOUT_SECS")
                     .ok()
@@ -1103,88 +1107,100 @@ impl Gateway {
         let index = r.affinity.as_ref().map_or(id, |s| {
             u64::from_le_bytes(hash(s.as_bytes())[..8].try_into().unwrap())
         }) as usize;
-        let mut busy = false;
         let media: Vec<hdlab_worker::MediaTag> = r
             .images
             .iter()
             .map(hdlab_worker::ImageSpan::media_tag)
             .collect();
-
-        for offset in 0..self.0.workers.len() {
-            let i = index.wrapping_add(offset) % self.0.workers.len();
-            let replica = &self.0.workers[i];
-            let w = Arc::clone(&replica.worker.read().unwrap());
-            if !w.is_ready() {
-                replica.refresh(&w);
-                continue;
-            }
-            let previous = {
-                let mut tenants = self.0.tenants.lock().unwrap();
-                let t = tenants.get_mut(&owner.key).unwrap();
-                if !t.current(&owner) {
-                    return Err(unavailable());
+        let admit_start = Instant::now();
+        loop {
+            let mut busy = false;
+            for offset in 0..self.0.workers.len() {
+                let i = index.wrapping_add(offset) % self.0.workers.len();
+                let replica = &self.0.workers[i];
+                let w = Arc::clone(&replica.worker.read().unwrap());
+                if !w.is_ready() {
+                    replica.refresh(&w);
+                    continue;
                 }
-                t.entries
-                    .values_mut()
-                    .filter(|e| {
-                        e.checkpoint
-                            .as_ref()
-                            .is_some_and(|p| p.matches(&w, *owner.ns, &r.prompt, &media))
-                    })
-                    .max_by_key(|e| e.checkpoint.as_ref().unwrap().len_tokens())
-                    .and_then(|e| {
-                        e.used = Instant::now();
-                        e.checkpoint.clone()
-                    })
-            };
-            let prefill_start = Instant::now();
-            let result = w.begin_media_request(
-                &r.images,
-                r.lora_pack,
-                id,
-                *owner.ns,
-                &r.prompt,
-                previous,
-                r.sampler.remaining_tokens,
-                r.priority && self.0.pm_enabled,
-                cancel,
-                |deficit| self.evict_checkpoint(w.generation(), deficit),
-            );
-            replica.refresh(&w);
-            match result {
-                Ok(Some(admission)) => {
-                    // The worker has consumed all patch rows. Do not keep
-                    // image payloads alive for the duration of a slow stream.
-                    r.images.clear();
-                    let prefill = prefill_start.elapsed();
-                    timetable::record("gw_req_recv", received, admission.leased, 0, id, 1, "");
-                    let lease = Generation::new(
-                        self.clone(),
-                        owner.clone(),
-                        i,
-                        w,
-                        id,
-                        r,
-                        admission,
-                        response::RequestTiming::new(req_start, prefill),
-                    );
-                    if !self.current(&owner) {
+                let previous = {
+                    let mut tenants = self.0.tenants.lock().unwrap();
+                    let t = tenants.get_mut(&owner.key).unwrap();
+                    if !t.current(&owner) {
                         return Err(unavailable());
                     }
-                    return Ok(lease);
-                }
-                Ok(None) => busy = true,
-                Err(_) if cancel.load(Relaxed) => return Err(unavailable()),
-                Err(_) => {
-                    self.0.metrics.faults.fetch_add(1, Relaxed);
+                    t.entries
+                        .values_mut()
+                        .filter(|e| {
+                            e.checkpoint
+                                .as_ref()
+                                .is_some_and(|p| p.matches(&w, *owner.ns, &r.prompt, &media))
+                        })
+                        .max_by_key(|e| e.checkpoint.as_ref().unwrap().len_tokens())
+                        .and_then(|e| {
+                            e.used = Instant::now();
+                            e.checkpoint.clone()
+                        })
+                };
+                let prefill_start = Instant::now();
+                let result = w.begin_media_request(
+                    &r.images,
+                    r.lora_pack,
+                    id,
+                    *owner.ns,
+                    &r.prompt,
+                    previous,
+                    r.sampler.remaining_tokens,
+                    r.priority && self.0.pm_enabled,
+                    cancel,
+                    |deficit| self.evict_checkpoint(w.generation(), deficit),
+                );
+                replica.refresh(&w);
+                match result {
+                    Ok(Some(admission)) => {
+                        // The worker has consumed all patch rows. Do not keep
+                        // image payloads alive for the duration of a slow stream.
+                        r.images.clear();
+                        let prefill = prefill_start.elapsed();
+                        timetable::record("gw_req_recv", received, admission.leased, 0, id, 1, "");
+                        let lease = Generation::new(
+                            self.clone(),
+                            owner.clone(),
+                            i,
+                            w,
+                            id,
+                            r,
+                            admission,
+                            response::RequestTiming::new(req_start, prefill),
+                        );
+                        if !self.current(&owner) {
+                            return Err(unavailable());
+                        }
+                        return Ok(lease);
+                    }
+                    Ok(None) => busy = true,
+                    Err(_) if cancel.load(Relaxed) => return Err(unavailable()),
+                    Err(_) => {
+                        self.0.metrics.faults.fetch_add(1, Relaxed);
+                    }
                 }
             }
-        }
-        if busy {
-            self.0.metrics.pressure.fetch_add(1, Relaxed);
-            Err(pressure())
-        } else {
-            Err(unavailable())
+            if busy {
+                if self.0.queue_wait
+                    && !cancel.load(Relaxed)
+                    && admit_start.elapsed() < self.0.queue_timeout
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                if cancel.load(Relaxed) {
+                    return Err(unavailable());
+                }
+                self.0.metrics.pressure.fetch_add(1, Relaxed);
+                return Err(pressure());
+            } else {
+                return Err(unavailable());
+            }
         }
     }
 }
@@ -1235,12 +1251,22 @@ async fn inference(g: Gateway, h: HeaderMap, body: Bytes, chat: bool) -> ApiResu
     let _guard = CancelAdmission(cancel.clone());
     g.0.metrics.waiting_queue_depth.fetch_add(1, Relaxed);
     let waiting = Waiting { gateway: g.clone() };
-    let job = tokio::task::spawn_blocking(move || {
-        let _waiting = waiting;
-        let permit = g.0.preprocessing.try_acquire().map_err(|_| {
+    let permit = if g.0.queue_wait {
+        match tokio::time::timeout(g.0.queue_timeout, g.0.preprocessing.clone().acquire_owned()).await {
+            Ok(Ok(p)) => p,
+            _ => {
+                g.0.metrics.pressure.fetch_add(1, Relaxed);
+                return Err(pressure());
+            }
+        }
+    } else {
+        g.0.preprocessing.clone().try_acquire_owned().map_err(|_| {
             g.0.metrics.pressure.fetch_add(1, Relaxed);
             pressure()
-        })?;
+        })?
+    };
+    let job = tokio::task::spawn_blocking(move || {
+        let _waiting = waiting;
         let prepared =
             request::prepare_with_loras(&g.0.loras, r, chat, &g.0.model, g.0.bounds, g.0.context)
                 .map_err(bad)?;
@@ -1905,7 +1931,8 @@ mod lora_admin_tests {
             capacity: 8,
             pressure_active: AtomicBool::new(false),
             reclaim_policy: CheckpointReclaimPolicy::from_env(None, false),
-            preprocessing: tokio::sync::Semaphore::new(1),
+            preprocessing: Arc::new(tokio::sync::Semaphore::new(1)),
+            queue_wait: false,
             queue_timeout: Duration::from_secs(2),
             cors_origin: Some(HeaderValue::from_static("*")),
             max_pin_ttl_secs: 3600,
