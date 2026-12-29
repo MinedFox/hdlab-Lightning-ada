@@ -3456,24 +3456,47 @@ struct Driver::Impl {
             return true;
         };
         const auto cap = std::min({decode_rows, max_logit_rows, max_slots});
-        for (uint32_t rows = 1; rows <= cap; ++rows) {
-            if (!capture(rows, decode_graphs[rows], nullptr)) return false;
-            if (!decode_graphs[rows]) return true; // OOM fallback cleared all graphs
+        if (cap >= 1u) {
+            if (!capture(1u, decode_graphs[1], nullptr)) return false;
+            if (!decode_graphs[1]) return true; // OOM or low-headroom fallback
         }
 
         if (draft.loaded && d_verify_rows) {
             const uint32_t max_verify_rows = uint32_t(std::min<uint64_t>({
                 max_chunk_rows, max_logit_rows, uint64_t(verify_slot_limit) * (draft_limit + 1u)}));
-            if (max_verify_rows == 0) return true;
-            verify_graphs.resize(max_verify_rows + 1);
-            // Include 47 before 48 so W4A8 rows 41-47 do not cross the imma_swiglu threshold.
-            constexpr uint32_t buckets[] = {2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 47, 48, 64, 80, 96, 128, 144, 160, 192, 224};
-            for (auto b : buckets) {
-                if (b >= max_verify_rows) break;
-                if (!capture(b, verify_graphs[b], d_verify_rows)) return false;
-                if (verify_graphs.empty() || !verify_graphs[b]) return true; // Decode/smaller verify graphs remain usable.
+            if (max_verify_rows > 0) {
+                verify_graphs.resize(max_verify_rows + 1);
+                // Priority capture for tight 12 GB headroom: capture max_verify_rows (e.g. 16 for k=15)
+                // and tile-aligned adaptive DFlash-2 depths (8 for k=7, 4 for k=3, 2 for k=1) first,
+                // then remaining descending buckets while headroom permits.
+                if (!capture(max_verify_rows, verify_graphs[max_verify_rows], d_verify_rows)) return false;
+                if (!verify_graphs.empty() && verify_graphs[max_verify_rows]) {
+                    constexpr uint32_t priority_buckets[] = {8, 4, 2};
+                    bool stop_verify = false;
+                    for (auto b : priority_buckets) {
+                        if (b >= max_verify_rows) continue;
+                        if (!capture(b, verify_graphs[b], d_verify_rows)) return false;
+                        if (verify_graphs.empty() || !verify_graphs[b]) {
+                            stop_verify = true;
+                            break;
+                        }
+                    }
+                    if (!stop_verify) {
+                        // Include 47 before 48 so W4A8 rows 41-47 do not cross the imma_swiglu threshold.
+                        constexpr uint32_t buckets[] = {6, 10, 12, 16, 20, 24, 32, 40, 47, 48, 64, 80, 96, 128, 144, 160, 192, 224};
+                        for (int idx = int(sizeof(buckets) / sizeof(buckets[0])) - 1; idx >= 0; --idx) {
+                            const uint32_t b = buckets[idx];
+                            if (b >= max_verify_rows) continue;
+                            if (!capture(b, verify_graphs[b], d_verify_rows)) return false;
+                            if (verify_graphs.empty() || !verify_graphs[b]) break;
+                        }
+                    }
+                }
             }
-            return capture(max_verify_rows, verify_graphs[max_verify_rows], d_verify_rows);
+        }
+        for (uint32_t rows = 2; rows <= cap; ++rows) {
+            if (!capture(rows, decode_graphs[rows], nullptr)) return false;
+            if (!decode_graphs[rows]) return true;
         }
         return true;
     }

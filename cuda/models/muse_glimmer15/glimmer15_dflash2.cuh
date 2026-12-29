@@ -1837,7 +1837,24 @@ struct DFlash2Engine : DraftScratch {
                         uint32_t logit_rows, uint32_t limit, uint64_t headroom, Note note,
                         std::string* err, QueryMem query_mem, uint64_t min_free_bytes = (64ull << 20)) {
         const DraftInput device(d_block_toks, input_rows);
-        for (uint32_t len = 2; len <= limit + 1; ++len) {
+        // Priority order for tight 12 GB headroom: capture tile-aligned adaptive DFlash-2
+        // proposal lengths first (limit+1 e.g. 16 for k=15, 8 for k=7, 4 for k=3, 2 for k=1),
+        // then remaining lengths in descending order while headroom permits.
+        std::vector<uint32_t> len_order;
+        len_order.reserve(limit);
+        auto push_len = [&](uint32_t v) {
+            if (v < 2u || v > limit + 1u) return;
+            for (uint32_t x : len_order) if (x == v) return;
+            len_order.push_back(v);
+        };
+        push_len(limit + 1u);
+        push_len(8u);
+        push_len(4u);
+        push_len(2u);
+        for (uint32_t v = limit + 1u; v >= 2u; --v) {
+            push_len(v);
+        }
+        for (uint32_t len : len_order) {
             const uint32_t cap = std::min(max_slots, batch_rows / len);
             for (uint32_t n = 1; n <= cap; n = std::min(n * 2, cap)) {
                 size_t free_bytes = 0, total_bytes = 0;

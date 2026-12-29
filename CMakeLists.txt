@@ -50,8 +50,8 @@ option(HDLAB_FAST_FMAD "Enable fast kernels with explicit fused operations" OFF)
 add_compile_definitions(HDLAB_FAST_FMAD=$<BOOL:${HDLAB_FAST_FMAD}>)
 if(MSVC)
   add_compile_options(
-    "$<$<COMPILE_LANGUAGE:C,CXX>:/W4;/fp:precise;/bigobj;/utf-8>"
-    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/bigobj,/fp:precise,/MD;--fmad=false;--ftz=false;--ptxas-options=-v>")
+    "$<$<COMPILE_LANGUAGE:C,CXX>:/W4;/fp:precise;/bigobj;/utf-8;/Zc:preprocessor>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/bigobj,/fp:precise,/MD,/Zc:preprocessor;--fmad=false;--ftz=false;--ptxas-options=-v>")
 else()
   add_compile_options(
     "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror>"
