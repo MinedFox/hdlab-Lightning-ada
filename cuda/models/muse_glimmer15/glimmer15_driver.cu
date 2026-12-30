@@ -25,11 +25,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <sstream>
@@ -100,19 +103,31 @@ bool available_memory(int device, size_t& available, size_t& total) {
     if (cudaMemGetInfo(&available, &total) != cudaSuccess) return false;
 #ifdef _WIN32
     if (const char* cap_env = std::getenv("HDLAB_WINDOWS_VRAM_CAP_MIB"); cap_env && *cap_env) {
-        const unsigned long long cap_mib = std::strtoull(cap_env, nullptr, 10);
-        if (cap_mib > 0) {
-            const uint64_t cap_bytes = std::min<uint64_t>(cap_mib << 20, total);
-            cudaDeviceProp prop{};
-            uint64_t budget{}, used{};
-            if (cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
-                platform::query_dxgi_local_vram(
-                    reinterpret_cast<const uint8_t*>(prop.luid), budget, used)) {
-                available = cap_bytes > used ? size_t(cap_bytes - used) : 0;
-            } else {
-                available = std::max<size_t>(available, size_t(cap_bytes));
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(cap_env);
+        while (*p && std::isspace(*p)) ++p;
+        if (*p && *p != '-' && std::isdigit(*p)) {
+            errno = 0;
+            char* end = nullptr;
+            const unsigned long long cap_mib =
+                std::strtoull(reinterpret_cast<const char*>(p), &end, 10);
+            const unsigned char* tail = reinterpret_cast<const unsigned char*>(end);
+            while (tail && *tail && std::isspace(*tail)) ++tail;
+            constexpr unsigned long long kMaxMib =
+                std::numeric_limits<uint64_t>::max() >> 20;
+            if (errno != ERANGE && end != reinterpret_cast<const char*>(p) &&
+                tail && *tail == '\0' && cap_mib > 0 && cap_mib <= kMaxMib) {
+                const uint64_t cap_bytes = std::min<uint64_t>(uint64_t(cap_mib) << 20, total);
+                cudaDeviceProp prop{};
+                uint64_t budget{}, used{};
+                if (cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+                    platform::query_dxgi_local_vram(
+                        reinterpret_cast<const uint8_t*>(prop.luid), budget, used)) {
+                    available = cap_bytes > used ? size_t(cap_bytes - used) : 0;
+                } else {
+                    available = std::min<size_t>(available, size_t(cap_bytes));
+                }
+                return true;
             }
-            return true;
         }
     }
     const char* ignore_dxgi = std::getenv("HDLAB_IGNORE_DXGI_BUDGET");
@@ -3464,11 +3479,13 @@ struct Driver::Impl {
             }
             if (status != cudaSuccess) {
                 if (status == cudaErrorMemoryAllocation) {
-                    if (verify) destroy_verify_graphs();
-                    else destroy_graphs();
+                    if (exec) {
+                        cudaGraphExecDestroy(exec);
+                        exec = nullptr;
+                    }
                     cudaGetLastError();
-                    std::fprintf(stderr, "glimmer15: %s graph OOM; falling back to eager\n",
-                                 verify ? "verify" : "decode");
+                    std::fprintf(stderr, "glimmer15: %s graph OOM (rows=%u); preserving captured graphs and falling back to eager\n",
+                                 verify ? "verify" : "decode", rows);
                     if (err) err->clear();
                     return true;
                 }
@@ -4564,8 +4581,12 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     // forward pass see padding. Sampling and tap ingestion retain real counts.
     uint32_t bucket = rows;
     cudaGraphExec_t graph = nullptr;
-    if (verify && !indices && samples == rows && !(b.opts.trace && b.opts.trace->on_tensor)) {
-        for (uint32_t n = rows; n < b.verify_graphs.size(); ++n) {
+    if (verify && !indices && samples == rows && !b.verify_graphs.empty() &&
+        !(b.opts.trace && b.opts.trace->on_tensor)) {
+        const uint32_t max_pad = std::min<uint32_t>(
+            uint32_t(b.verify_graphs.size() - 1u),
+            rows <= 47u ? std::min<uint32_t>(47u, rows * 2u) : rows * 2u);
+        for (uint32_t n = rows; n <= max_pad; ++n) {
             if (!b.verify_graphs[n]) continue;
             graph = b.verify_graphs[n];
             bucket = n;
